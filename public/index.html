@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RIZIN ニュース配信</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; margin-top: 1rem; font-weight: 600; }
+    input { width: 100%; padding: 0.6rem; box-sizing: border-box; margin-top: 0.25rem; }
+    button { margin-top: 1.25rem; width: 100%; padding: 0.85rem; font-size: 1rem; cursor: pointer; background: #5865f2; color: #fff; border: none; border-radius: 8px; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    pre { background: #f4f4f5; padding: 1rem; border-radius: 8px; overflow: auto; font-size: 0.85rem; white-space: pre-wrap; }
+    .hint { font-size: 0.85rem; color: #666; margin-top: 0.5rem; }
+  </style>
+</head>
+<body>
+  <h1>RIZIN ニュース配信</h1>
+  <p>手動で Discord に送ります（記事5件 + YouTube 10件）。</p>
+  <label for="secret">APP_SECRET（Vercel に設定した値）</label>
+  <input id="secret" type="password" autocomplete="current-password" placeholder="Bearer 用の秘密文字列" />
+  <p class="hint">環境変数 APP_SECRET と同じ値を入力してください。</p>
+  <button type="button" id="btn">配信する</button>
+  <p class="hint" id="msg"></p>
+  <pre id="out" hidden></pre>
+
+  <script>
+    const btn = document.getElementById("btn");
+    const msg = document.getElementById("msg");
+    const out = document.getElementById("out");
+    const secret = document.getElementById("secret");
+
+    btn.addEventListener("click", async () => {
+      const t = secret.value.trim();
+      if (!t) {
+        msg.textContent = "APP_SECRET を入力してください。";
+        return;
+      }
+      msg.textContent = "送信中…";
+      out.hidden = true;
+      btn.disabled = true;
+      try {
+        const r = await fetch("/api/send", {
+          method: "POST",
+          headers: {
+            "Authorization": "Bearer " + t,
+            "Content-Type": "application/json",
+          },
+        });
+        const text = await r.text();
+        let body;
+        try { body = JSON.parse(text); } catch { body = text; }
+        out.textContent = typeof body === "string" ? body : JSON.stringify(body, null, 2);
+        out.hidden = false;
+        msg.textContent = r.ok ? "完了" : "エラー (" + r.status + ")";
+      } catch (e) {
+        msg.textContent = "通信エラー: " + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

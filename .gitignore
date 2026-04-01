@@ -1,0 +1,19 @@
+# 秘密情報（絶対に push しない）
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+ENV/
+
+# エディタ・OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
