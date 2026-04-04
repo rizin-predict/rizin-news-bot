@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Googleニュース RSS（RIZIN）で最大5件、YouTube Data API v3 で最新動画を取得する。
+Googleニュース RSS（RIZIN）で最大10件、YouTube Data API v3 で最新動画を取得する。
 
-- Discord: 親ポスト「RIZINニュース」+ 🔥【日付（媒体名）】→ ニュース URL 5件 → YouTube（最大10件・2通）。`--youtube-only` で YouTube のみ
-- ニュースは常に RSS 上の最新5件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
+- Discord: WEB記事（見出し＋リンク・最大10件・2通）→ YouTube（最大10件・2通）。`--youtube-only` で YouTube のみ
+- ニュースは常に RSS 上の最新10件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
 - 重複送信 OK（送信履歴ファイルは使わない）
 - .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY
 """
@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 # ── 設定 ────────────────────────────────────────────
 RSS_URL     = "https://news.google.com/rss/search?q=RIZIN&hl=ja&gl=JP&ceid=JP:ja"
-MAX_ITEMS   = 5
+MAX_ITEMS   = 10
 
 REPLY_LIMIT  = 120   # リプライ要約部上限(X文字数 / URL 23文字は別計算)
 
@@ -513,23 +513,23 @@ def make_summaries(entries: list[dict]) -> list[str]:
 
 
 # ── 親ポスト生成 ──────────────────────────────────────
+def news_row_line(e: dict) -> str:
+    """1記事の見出し行（末尾の「 - 媒体名」は落とす）。Discord 送信時は ** をエスケープすること。"""
+    body = (e.get("title") or "").split(" - ")[0].strip()
+    dl = (e.get("date_label") or "").strip()
+    media = (e.get("media_name") or "").strip()
+    if dl:
+        md = _date_label_no_year(dl)
+        if media:
+            return f"🔥 【{md}（{media}）】{body}"
+        return f"🔥 【{md}】{body}"
+    return f"🔥 {body}"
+
+
 def make_parent_post(entries: list[dict]) -> str:
-    """Discord 用: RIZINニュース + 各行 🔥 【M月D日（媒体名）】本文（省略なし）。"""
+    """ターミナル用: RIZINニュース + 各行 🔥 【M月D日（媒体名）】本文（省略なし）。"""
     header = "RIZINニュース\n\n"
-    row_lines: list[str] = []
-    for e in entries:
-        # 末尾の「 - 媒体名」だけ落とし、本文は短縮しない
-        body = (e.get("title") or "").split(" - ")[0].strip()
-        dl = (e.get("date_label") or "").strip()
-        media = (e.get("media_name") or "").strip()
-        if dl:
-            md = _date_label_no_year(dl)
-            if media:
-                row_lines.append(f"🔥 【{md}（{media}）】{body}")
-            else:
-                row_lines.append(f"🔥 【{md}】{body}")
-        else:
-            row_lines.append(f"🔥 {body}")
+    row_lines = [news_row_line(e) for e in entries]
 
     base_post = header + "\n".join(row_lines)
     base_tags = "\n\n" + PARENT_TAGS
@@ -645,6 +645,90 @@ def format_youtube_discord_block(
     return "\n".join(lines).strip()
 
 
+def format_news_discord_block(
+    entries: list[dict],
+    *,
+    part_index: int = 1,
+    part_total: int = 1,
+    index_start: int = 1,
+    hashtag_entries: list[dict] | None = None,
+) -> str:
+    """WEB記事を「見出し」「リンク」のブロックに分けて Discord 用に整形する。"""
+    if not entries:
+        return ""
+
+    n = len(entries)
+    sub = f"{part_index}/{part_total}" if part_total > 1 else "1/1"
+    lines = [
+        f"📰 **WEB記事**（Googleニュース・{sub}・{n}件）",
+        "",
+        "**【見出し】**",
+    ]
+    for j, e in enumerate(entries):
+        i = index_start + j
+        line = news_row_line(e).replace("**", "＊＊")
+        lines.append(f"{i}. {line}")
+    lines.append("")
+    lines.append("**【リンク】**")
+    for e in entries:
+        lines.append(e["url"])
+
+    out = "\n".join(lines).strip()
+    if hashtag_entries is not None and part_index == 1:
+        tag_lines = "\n\n" + PARENT_TAGS
+        for name in extract_fighter_names(hashtag_entries):
+            tag_lines += f" #{name}"
+        out += tag_lines
+    return out
+
+
+def send_news_to_discord(entries: list[dict]) -> None:
+    """WEB記事を最大2通（1通目: 1〜5件、2通目: 6〜10件）で Discord に送る。"""
+    import time
+
+    if not entries:
+        return
+    n = len(entries)
+    if n <= 5:
+        send_to_discord(
+            format_news_discord_block(
+                entries,
+                part_index=1,
+                part_total=1,
+                index_start=1,
+                hashtag_entries=entries,
+            )
+        )
+        print("WEB記事 Discord 送信完了（1通）")
+        time.sleep(0.5)
+        return
+
+    first = entries[:5]
+    second = entries[5:10]
+    send_to_discord(
+        format_news_discord_block(
+            first,
+            part_index=1,
+            part_total=2,
+            index_start=1,
+            hashtag_entries=entries,
+        )
+    )
+    print("WEB記事 Discord 1/2 送信完了")
+    time.sleep(0.5)
+    if second:
+        send_to_discord(
+            format_news_discord_block(
+                second,
+                part_index=2,
+                part_total=2,
+                index_start=6,
+            )
+        )
+        print("WEB記事 Discord 2/2 送信完了")
+        time.sleep(0.5)
+
+
 def send_youtube_to_discord(videos: list[dict]) -> None:
     """YouTube を常に2通（1通目: 1〜5件目、2通目: 6〜10件目）で Discord に送る。"""
     import time
@@ -675,16 +759,8 @@ def send_discord_rizin_digest(
     entries: list[dict],
     youtube_videos: list[dict],
 ) -> None:
-    """Googleニュース（親ポスト＋記事URL5件）と YouTube を Discord に送る。"""
-    import time
-
-    send_to_discord(make_parent_post(entries))
-    print("親ポスト 送信完了")
-    time.sleep(1)
-    for i, e in enumerate(entries, 1):
-        send_to_discord(e["url"])
-        print(f"ニュース URL {i}/{len(entries)} 送信完了")
-        time.sleep(0.5)
+    """Googleニュース（WEB記事・見出し＋リンク・最大10件・2通）と YouTube を Discord に送る。"""
+    send_news_to_discord(entries)
     if youtube_videos:
         send_youtube_to_discord(youtube_videos)
 
