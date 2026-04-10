@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Googleニュース RSS（RIZIN）で最大10件、YouTube Data API v3 で最新動画を取得する。
+Googleニュース RSS（RIZIN）で最大15件、YouTube Data API v3 で最新動画を取得する。
 
-- Discord: WEB記事（見出し＋リンク・最大10件・2通）→ YouTube（最大10件・2通）。`--youtube-only` で YouTube のみ
-- ニュースは常に RSS 上の最新10件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
+- Discord: WEB記事（見出し＋リンク・最大15件・2000字以内になるよう分割）→ YouTube（最大15件・同様）。`--youtube-only` で YouTube のみ
+- ニュースは常に RSS 上の最新15件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
 - 重複送信 OK（送信履歴ファイルは使わない）
 - .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY
 """
@@ -24,7 +24,13 @@ from dotenv import load_dotenv
 
 # ── 設定 ────────────────────────────────────────────
 RSS_URL     = "https://news.google.com/rss/search?q=RIZIN&hl=ja&gl=JP&ceid=JP:ja"
-MAX_ITEMS   = 10
+MAX_ITEMS   = 15
+# Webhook content は最大2000文字。長いリダイレクトURL対策で動的分割時の目安
+DISCORD_MAX_CONTENT_LENGTH = 2000
+# 見出し・通番表記のぶんを除き、本文はこの文字数を目安にチャンクする
+DISCORD_SAFE_CONTENT_LENGTH = 1300
+# 1 行のリンク（Yahoo リダイレクト等）が Discord 全体の上限を圧迫しないよう切り詰める
+DISCORD_MAX_URL_LINE_LENGTH = 1500
 
 REPLY_LIMIT  = 120   # リプライ要約部上限(X文字数 / URL 23文字は別計算)
 
@@ -34,7 +40,7 @@ PARENT_TAGS = "#RIZIN #格闘技 #MMA #総合格闘技 #RIZIN53"
 # YouTube Data API v3（search.list / 最新動画）
 YOUTUBE_SEARCH_QUERY = "RIZIN"
 # 返す本数（除外後にこの件数になるまで API をページング）
-YOUTUBE_MAX_RESULTS = 10
+YOUTUBE_MAX_RESULTS = 15
 # 1回の search.list で取る上限（除外分を見込んで多めに）
 YOUTUBE_SEARCH_PAGE_SIZE = 50
 # 直近送信分など除外する videoId（空なら除外なし・重複許可で最新だけ取る場合は空推奨）
@@ -597,12 +603,23 @@ def display_youtube(videos: list[dict]) -> None:
 
 
 # ── Discord 送信 ──────────────────────────────────────
+def _discord_shorten_url_line(url: str) -> str:
+    """1 メッセージ内のリンク行用。極端に長い URL は省略（クリックできない場合あり）。"""
+    u = (url or "").strip()
+    m = DISCORD_MAX_URL_LINE_LENGTH
+    if len(u) <= m:
+        return u
+    return u[: m - 1] + "…"
+
+
 def send_to_discord(message: str) -> None:
     """Discord Webhook に 1 件のメッセージを送信する（下位API）。"""
     load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
     webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
     if not webhook_url:
         raise ValueError(".env に DISCORD_WEBHOOK_URL が設定されていません。")
+    if len(message) > DISCORD_MAX_CONTENT_LENGTH:
+        message = message[: DISCORD_MAX_CONTENT_LENGTH - 8] + "\n…(省略)"
     resp = requests.post(webhook_url, json={"content": message}, timeout=10)
     resp.raise_for_status()
 
@@ -671,7 +688,7 @@ def format_news_discord_block(
     lines.append("")
     lines.append("**【リンク】**")
     for e in entries:
-        lines.append(e["url"])
+        lines.append(_discord_shorten_url_line(e["url"]))
 
     out = "\n".join(lines).strip()
     if hashtag_entries is not None and part_index == 1:
@@ -682,76 +699,114 @@ def format_news_discord_block(
     return out
 
 
+def _chunk_news_for_discord(entries: list[dict]) -> list[list[dict]]:
+    """各メッセージが Discord 文字数上限を超えないよう、件数は可変で分割する。"""
+    if not entries:
+        return []
+    chunks: list[list[dict]] = []
+    i = 0
+    n = len(entries)
+    safe = DISCORD_SAFE_CONTENT_LENGTH
+    while i < n:
+        chunk: list[dict] = []
+        idx_start = i + 1
+        is_first = len(chunks) == 0
+        for j in range(i, n):
+            trial = chunk + [entries[j]]
+            text = format_news_discord_block(
+                trial,
+                part_index=1,
+                part_total=1,
+                index_start=idx_start,
+                hashtag_entries=entries if is_first else None,
+            )
+            if len(text) > safe and chunk:
+                break
+            chunk = trial
+        if not chunk:
+            chunk = [entries[i]]
+        chunks.append(chunk)
+        i += len(chunk)
+    return chunks
+
+
+def _chunk_videos_for_discord(videos: list[dict]) -> list[list[dict]]:
+    """YouTube ブロックが Discord 文字数上限を超えないよう分割する。"""
+    if not videos:
+        return []
+    chunks: list[list[dict]] = []
+    i = 0
+    n = len(videos)
+    safe = DISCORD_SAFE_CONTENT_LENGTH
+    while i < n:
+        chunk: list[dict] = []
+        idx_start = i + 1
+        for j in range(i, n):
+            trial = chunk + [videos[j]]
+            text = format_youtube_discord_block(
+                trial,
+                part_index=1,
+                part_total=1,
+                index_start=idx_start,
+            )
+            if len(text) > safe and chunk:
+                break
+            chunk = trial
+        if not chunk:
+            chunk = [videos[i]]
+        chunks.append(chunk)
+        i += len(chunk)
+    return chunks
+
+
 def send_news_to_discord(entries: list[dict]) -> None:
-    """WEB記事を最大2通（1通目: 1〜5件、2通目: 6〜10件）で Discord に送る。"""
+    """WEB記事を Discord に送る（5件単位を目安に、文字数で分割）。"""
     import time
 
     if not entries:
         return
-    n = len(entries)
-    if n <= 5:
-        send_to_discord(
-            format_news_discord_block(
-                entries,
-                part_index=1,
-                part_total=1,
-                index_start=1,
-                hashtag_entries=entries,
-            )
+    chunks = _chunk_news_for_discord(entries)
+    part_total = len(chunks)
+    offset = 0
+    for idx, chunk in enumerate(chunks):
+        part_index = idx + 1
+        index_start = offset + 1
+        offset += len(chunk)
+        msg = format_news_discord_block(
+            chunk,
+            part_index=part_index,
+            part_total=part_total,
+            index_start=index_start,
+            hashtag_entries=entries if part_index == 1 else None,
         )
-        print("WEB記事 Discord 送信完了（1通）")
-        time.sleep(0.5)
-        return
-
-    first = entries[:5]
-    second = entries[5:10]
-    send_to_discord(
-        format_news_discord_block(
-            first,
-            part_index=1,
-            part_total=2,
-            index_start=1,
-            hashtag_entries=entries,
-        )
-    )
-    print("WEB記事 Discord 1/2 送信完了")
-    time.sleep(0.5)
-    if second:
-        send_to_discord(
-            format_news_discord_block(
-                second,
-                part_index=2,
-                part_total=2,
-                index_start=6,
-            )
-        )
-        print("WEB記事 Discord 2/2 送信完了")
+        send_to_discord(msg)
+        label = f"{part_index}/{part_total}" if part_total > 1 else "1通"
+        print(f"WEB記事 Discord {label} 送信完了")
         time.sleep(0.5)
 
 
 def send_youtube_to_discord(videos: list[dict]) -> None:
-    """YouTube を常に2通（1通目: 1〜5件目、2通目: 6〜10件目）で Discord に送る。"""
+    """YouTube を Discord に送る（5件単位を目安に、文字数で分割）。"""
     import time
 
     if not videos:
         return
-    first = videos[:5]
-    second = videos[5:10]
-    if first:
-        send_to_discord(
-            format_youtube_discord_block(
-                first, part_index=1, part_total=2, index_start=1
-            )
+    chunks = _chunk_videos_for_discord(videos)
+    part_total = len(chunks)
+    offset = 0
+    for idx, chunk in enumerate(chunks):
+        part_index = idx + 1
+        index_start = offset + 1
+        offset += len(chunk)
+        msg = format_youtube_discord_block(
+            chunk,
+            part_index=part_index,
+            part_total=part_total,
+            index_start=index_start,
         )
-        print("YouTube Discord 1/2 送信完了")
-        time.sleep(0.5)
-    if second:
-        send_to_discord(
-            format_youtube_discord_block(
-                second, part_index=2, part_total=2, index_start=6
-            )
-        )
-        print("YouTube Discord 2/2 送信完了")
+        send_to_discord(msg)
+        label = f"{part_index}/{part_total}" if part_total > 1 else "1通"
+        print(f"YouTube Discord {label} 送信完了")
         time.sleep(0.5)
 
 
@@ -759,7 +814,7 @@ def send_discord_rizin_digest(
     entries: list[dict],
     youtube_videos: list[dict],
 ) -> None:
-    """Googleニュース（WEB記事・見出し＋リンク・最大10件・2通）と YouTube を Discord に送る。"""
+    """Googleニュース（WEB記事・見出し＋リンク・最大15件）と YouTube を Discord に送る。"""
     send_news_to_discord(entries)
     if youtube_videos:
         send_youtube_to_discord(youtube_videos)
@@ -815,7 +870,7 @@ def main():
         if not yt_key.strip():
             print("YOUTUBE_API_KEY が未設定です。")
             return
-        print("YouTube を取得中（除外IDをスキップし最大10件）...")
+        print("YouTube を取得中（除外IDをスキップし最大15件）...")
         youtube_videos = fetch_youtube_latest_videos(yt_key)
         if not youtube_videos:
             print("YouTube 動画を取得できませんでした。")
