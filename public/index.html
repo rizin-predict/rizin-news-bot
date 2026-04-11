@@ -23,7 +23,7 @@
   <p>手動で Discord に送ります。配信内容はボタンごとに分かれています。</p>
   <label for="secret">APP_SECRET（Vercel に設定した値）</label>
   <input id="secret" type="password" autocomplete="current-password" placeholder="Bearer 用の秘密文字列" />
-  <p class="hint">環境変数 APP_SECRET と同じ値を入力してください。YouTube には <code>YOUTUBE_API_KEY</code>、オッズには <code>ODDS_API_KEY</code> が Vercel に必要です。</p>
+  <p class="hint">環境変数 APP_SECRET と同じ値を入力してください。YouTube には <code>YOUTUBE_API_KEY</code>。オッズは既定で Best Fight Odds（キー不要）。The Odds API に戻す場合は <code>ODDS_PROVIDER=the_odds_api</code> と <code>ODDS_API_KEY</code> を設定してください。</p>
 
   <div class="row-limit">
     <label for="news-limit">記事の配信件数（1〜50）</label>
