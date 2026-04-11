@@ -7,7 +7,7 @@ Googleニュース RSS（RIZIN）で最大15件、YouTube Data API v3 で最新�
 - 記事 / YouTube の配信件数は `--news-limit` / `--youtube-limit` または API・UI の JSON で指定（上限は NEWS_LIMIT_CAP / YOUTUBE_LIMIT_CAP）
 - ニュースは常に RSS 上の最新15件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
 - 重複送信 OK（送信履歴ファイルは使わない）
-- .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY / ODDS_API_KEY（RIZIN オッズ通知用）
+- .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY / ODDS_API_KEY（オッズ）。任意: ODDS_MATCH_KEYWORDS / ODDS_EXTRA_EVENT_IDS / ODDS_FETCH_MODE
 """
 
 import os
@@ -63,9 +63,12 @@ YOUTUBE_EXCLUDE_TITLE_KEYWORDS = (
 
 # The Odds API v4（MMA / RIZIN オッズ）
 ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports/mma_mixed_martial_arts/odds"
-# まず regions で広く取得し「RIZIN」試合を見つける（bookmakers だけだと対戦名に RIZIN が無く全落ちしやすい）
-# 環境変数 ODDS_REGIONS で上書き可（例: us,eu,au）
+# 取得は既定で bookmakers のみ（ドキュメント: regions と併用時は bookmakers が優先）。BetOnline の掲載と揃えやすい。
+# regions のみ取得に戻す場合は環境変数 ODDS_FETCH_MODE=regions
 ODDS_REGIONS_DEFAULT = "us,eu,au"
+# イベント JSON 内のどれかに「部分一致」すれば採用（The Odds API は多くの場合選手名のみで RIZIN 文字列が無い）
+# 例: Landmark 系カードはサイト上は /mma/rizin-landmark-13 だが API には「Landmark」だけが載ることがある
+ODDS_MATCH_KEYWORDS_DEFAULT = "RIZIN,RIZIN LANDMARK,LANDMARK"
 # 表示・Discord に載せるブックのみ（キー一覧）: https://the-odds-api.com/sports-odds-data/bookmaker-apis.html
 ODDS_BOOKMAKER_KEYS = "betonlineag"
 ODDS_MARKETS = "h2h"
@@ -645,35 +648,57 @@ def display_youtube(videos: list[dict]) -> None:
 
 
 # ── The Odds API（MMA / RIZIN）──────────────────────────
-def _text_has_rizin(s: str) -> bool:
-    return "RIZIN" in (s or "").upper()
+def _odds_match_keyword_list() -> list[str]:
+    """環境変数 ODDS_MATCH_KEYWORDS（カンマ区切り）または既定。比較は大文字化して部分一致。"""
+    raw = (os.getenv("ODDS_MATCH_KEYWORDS") or "").strip()
+    if not raw:
+        raw = ODDS_MATCH_KEYWORDS_DEFAULT
+    out: list[str] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if p:
+            out.append(p.upper())
+    return out if out else ["RIZIN"]
 
 
-def _jsonish_contains_rizin(obj, _depth: int = 0) -> bool:
-    """API が返すイベント辞書のどこかに RIZIN が含まれるか（市場名・outcome 等も対象）。"""
+def _text_matches_any_keyword(s: str, keywords_upper: list[str]) -> bool:
+    u = (s or "").upper()
+    return any(k in u for k in keywords_upper)
+
+
+def _jsonish_contains_any_keyword(obj, keywords_upper: list[str], _depth: int = 0) -> bool:
+    """イベント JSON 内のいずれかの文字列に、キーワードのいずれかが部分一致するか。"""
     if _depth > 40:
         return False
     if isinstance(obj, str):
-        return _text_has_rizin(obj)
+        return _text_matches_any_keyword(obj, keywords_upper)
     if isinstance(obj, dict):
-        return any(_jsonish_contains_rizin(v, _depth + 1) for v in obj.values())
+        return any(
+            _jsonish_contains_any_keyword(v, keywords_upper, _depth + 1) for v in obj.values()
+        )
     if isinstance(obj, list):
-        return any(_jsonish_contains_rizin(v, _depth + 1) for v in obj)
+        return any(
+            _jsonish_contains_any_keyword(v, keywords_upper, _depth + 1) for v in obj
+        )
     return False
 
 
-def _event_matches_rizin_filter(event: dict) -> bool:
-    """対戦名・ブック名、またはイベント JSON 内のいずれかに RIZIN が含まれる試合。"""
+def _event_matches_odds_keyword_filter(event: dict, keywords_upper: list[str]) -> bool:
+    """対戦名・ブック名、またはイベント JSON 内のいずれかにマッチキーワードが含まれる試合。"""
     home = event.get("home_team") or ""
     away = event.get("away_team") or ""
-    if _text_has_rizin(home) or _text_has_rizin(away):
+    if _text_matches_any_keyword(home, keywords_upper) or _text_matches_any_keyword(
+        away, keywords_upper
+    ):
         return True
     for bm in event.get("bookmakers") or []:
         if not isinstance(bm, dict):
             continue
-        if _text_has_rizin(bm.get("title") or "") or _text_has_rizin(bm.get("key") or ""):
+        if _text_matches_any_keyword(
+            bm.get("title") or "", keywords_upper
+        ) or _text_matches_any_keyword(bm.get("key") or "", keywords_upper):
             return True
-    return _jsonish_contains_rizin(event)
+    return _jsonish_contains_any_keyword(event, keywords_upper)
 
 
 def _filter_event_bookmakers_to_allowed(event: dict, allowed: frozenset[str]) -> dict:
@@ -703,40 +728,71 @@ def fetch_rizin_odds_events(
     *,
     bookmakers: str = ODDS_BOOKMAKER_KEYS,
 ) -> list[dict]:
-    """The Odds API から MMA オッズを取得し、RIZIN 関連試合のみ返す（単体呼び出し可）。
+    """The Odds API から MMA オッズを取得し、キーワードに合致する試合のみ返す（単体呼び出し可）。
 
-    掲載試合の発見のため `regions` で取得し、イベント内に RIZIN が含まれるものだけ残す。
-    その後 `ODDS_BOOKMAKER_KEYS`（既定 BetOnline）以外のブックは落として返す。
+    既定は `bookmakers=BetOnline` で取得（`ODDS_FETCH_MODE=regions` で従来の regions のみに切替）。
+    試合の絞り込みは `ODDS_MATCH_KEYWORDS`（既定に RIZIN / Landmark 系を含む）。
+    キーワードでも拾えない場合は `ODDS_EXTRA_EVENT_IDS`（The Odds API の event id カンマ区切り）で追補可能。
+    その後 `bookmakers` 引数で許可したブック以外は落として返す。
     """
     key = (api_key or "").strip()
     if not key:
         raise ValueError("api_key が空です。環境変数 ODDS_API_KEY を設定してください。")
 
     load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    bm_arg = (bookmakers or ODDS_BOOKMAKER_KEYS).strip()
+    fetch_mode = (os.getenv("ODDS_FETCH_MODE") or "").strip().lower()
     regions = (os.getenv("ODDS_REGIONS") or "").strip() or ODDS_REGIONS_DEFAULT
 
-    params = {
+    params: dict = {
         "apiKey": key,
-        "regions": regions,
         "markets": ODDS_MARKETS,
         "oddsFormat": ODDS_FORMAT,
     }
+    # The Odds API: bookmakers と regions の両方指定時は bookmakers が優先。既定は BetOnline のみ指定。
+    if fetch_mode == "regions":
+        params["regions"] = regions
+    else:
+        params["bookmakers"] = bm_arg
+
+    keywords_upper = _odds_match_keyword_list()
     resp = requests.get(ODDS_API_BASE, params=params, timeout=20)
     resp.raise_for_status()
     data = resp.json()
     if not isinstance(data, list):
         return []
 
-    bm_arg = (bookmakers or ODDS_BOOKMAKER_KEYS).strip()
     allowed = frozenset(k.strip().lower() for k in bm_arg.split(",") if k.strip())
 
     out: list[dict] = []
+    seen_ids: set[str] = set()
     for e in data:
         if not isinstance(e, dict):
             continue
-        if not _event_matches_rizin_filter(e):
+        if not _event_matches_odds_keyword_filter(e, keywords_upper):
             continue
+        eid = (e.get("id") or "").strip()
+        if eid:
+            seen_ids.add(eid)
         out.append(_filter_event_bookmakers_to_allowed(e, allowed))
+
+    extra_ids = (os.getenv("ODDS_EXTRA_EVENT_IDS") or "").strip()
+    if extra_ids:
+        p2 = dict(params)
+        p2["eventIds"] = extra_ids
+        r2 = requests.get(ODDS_API_BASE, params=p2, timeout=20)
+        r2.raise_for_status()
+        data2 = r2.json()
+        if isinstance(data2, list):
+            for e in data2:
+                if not isinstance(e, dict):
+                    continue
+                eid = (e.get("id") or "").strip()
+                if eid and eid in seen_ids:
+                    continue
+                if eid:
+                    seen_ids.add(eid)
+                out.append(_filter_event_bookmakers_to_allowed(e, allowed))
     return out
 
 
@@ -858,11 +914,11 @@ def send_rizin_odds_to_discord(events: list[dict]) -> None:
         embed = {
             "title": "📊 RIZIN オッズ（MMA）",
             "description": (
-                "The Odds API の応答に、**RIZIN** を含む試合が見つかりませんでした。\n"
-                "・直近は海外ブックに未掲載のこともあります\n"
-                "・環境変数 **ODDS_REGIONS**（例: `us,eu,au`）で地域を変えて試せます\n"
-                "・掲載は **BetOnline** のみ Discord に出します（他ブックで RIZIN と判定された試合でも、"
-                "BetOnline に行が無い場合はオッズ行が空になります）"
+                "The Odds API の応答に、**ODDS_MATCH_KEYWORDS**（既定: RIZIN / Landmark 系）に合う試合がありませんでした。\n"
+                "・API は多くの場合「選手名のみ」で、サイトの **RIZIN Landmark** などの表記が JSON に無いことがあります\n"
+                "・**ODDS_MATCH_KEYWORDS** にカード固有の文字列や選手名の一部を追加して試してください\n"
+                "・The Odds API の **event id** が分かる場合は **ODDS_EXTRA_EVENT_IDS** で追補できます\n"
+                "・**ODDS_FETCH_MODE=regions** にすると regions ベース取得に戻します（**ODDS_REGIONS**）"
             )[:4096],
             "color": 0x95A5A6,
             "footer": {"text": "The Odds API · BetOnline.ag"},
