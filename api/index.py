@@ -106,7 +106,7 @@ def send_youtube_only(
 
 @app.post("/odds")
 def send_odds_only(authorization: str | None = Header(None)):
-    """最新オッズのみ（The Odds API）。Authorization: Bearer <APP_SECRET>"""
+    """最新オッズのみ（既定 auto: BFO + The Odds API）。Authorization: Bearer <APP_SECRET>"""
     _verify_bearer(authorization)
     return rizin_main.fetch_and_send_rizin_odds()
 

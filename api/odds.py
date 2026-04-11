@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Vercel: POST /api/odds → オッズのみ Discord 配信。"""
+"""Vercel: POST /api/odds → オッズのみ Discord 配信（main.fetch_and_send_rizin_odds と同じロジック）。"""
 import json
 import os
 import sys
