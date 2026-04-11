@@ -3,7 +3,7 @@
 Googleニュース RSS（RIZIN）で最大15件、YouTube Data API v3 で最新動画を取得する。
 
 - Discord: WEB記事（見出し＋リンク・最大15件・2000字以内になるよう分割）→ YouTube（最大15件・同様）。`--youtube-only` で YouTube のみ
-- オッズ: 既定は **Best Fight Odds**（HTML・サイト名を Discord に明記）。`ODDS_PROVIDER=the_odds_api` で The Odds API（要 `ODDS_API_KEY`）。`fetch_and_send_rizin_odds` / `--odds-only`
+- オッズ: 既定 **`auto`**（`ODDS_API_KEY` があれば The Odds API を優先し、h2h に数値がなければ Best Fight Odds）。`ODDS_PROVIDER=bfo|the_odds_api` で固定可
 - 記事 / YouTube の配信件数は `--news-limit` / `--youtube-limit` または API・UI の JSON で指定（上限は NEWS_LIMIT_CAP / YOUTUBE_LIMIT_CAP）
 - ニュースは常に RSS 上の最新15件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
 - 重複送信 OK（送信履歴ファイルは使わない）
@@ -71,15 +71,17 @@ ODDS_REGIONS_DEFAULT = "us,eu,au"
 # 例: Landmark 系カードはサイト上は /mma/rizin-landmark-13 だが API には「Landmark」だけが載ることがある
 ODDS_MATCH_KEYWORDS_DEFAULT = "RIZIN,RIZIN LANDMARK,LANDMARK"
 # 表示・Discord に載せるブックのみ（キー一覧）: https://the-odds-api.com/sports-odds-data/bookmaker-apis.html
-ODDS_BOOKMAKER_KEYS = "betonlineag"
+# 既定は DraftKings（MMA の掲載が出やすい）。BetOnline のみにしたい場合は環境変数で betonlineag 等
+ODDS_BOOKMAKER_KEYS = "draftkings"
 ODDS_MARKETS = "h2h"
 ODDS_FORMAT = "decimal"
 # Discord: 1 メッセージあたり最大 10 embeds
 DISCORD_MAX_EMBEDS_PER_MESSAGE = 10
 
-# ── Best Fight Odds（既定のオッズ取得元・API キー不要）────────────────
-# ODDS_PROVIDER=the_odds_api のときのみ The Odds API を使う
-ODDS_PROVIDER_DEFAULT = "bfo"
+# ── Best Fight Odds / プロバイダ ─────────────────
+# auto: ODDS_API_KEY があれば The Odds API を優先（h2h に数値があれば採用）、なければ BFO。
+# bfo / the_odds_api で固定も可。
+ODDS_PROVIDER_DEFAULT = "auto"
 BFO_LISTING_URL = "https://www.bestfightodds.com/events/mma"
 BFO_SITE_NAME = "Best Fight Odds"
 BFO_SITE_URL = "https://www.bestfightodds.com"
@@ -660,11 +662,92 @@ def display_youtube(videos: list[dict]) -> None:
 # ── Best Fight Odds（HTML・サイト名を通知に明記）────────────────
 def _odds_provider_normalized() -> str:
     v = (os.getenv("ODDS_PROVIDER") or ODDS_PROVIDER_DEFAULT).strip().lower()
+    if v in ("auto", "", "default"):
+        return "auto"
     if v in ("bfo", "bestfightodds", "best_fight_odds"):
         return "bfo"
     if v in ("the_odds_api", "oddsapi", "theoddsapi"):
         return "the_odds_api"
-    return "bfo"
+    return "auto"
+
+
+def _odds_primary_book_label() -> str:
+    k = (ODDS_BOOKMAKER_KEYS.split(",")[0] or "draftkings").strip().lower()
+    nick = {
+        "draftkings": "DraftKings",
+        "fanduel": "FanDuel",
+        "betonlineag": "BetOnline.ag",
+        "betmgm": "BetMGM",
+        "pinnacle": "Pinnacle",
+    }
+    return nick.get(k, k or "book")
+
+
+def _odds_event_has_h2h_price(event: dict) -> bool:
+    for bm in event.get("bookmakers") or []:
+        if not isinstance(bm, dict):
+            continue
+        for mkt in bm.get("markets") or []:
+            if not isinstance(mkt, dict):
+                continue
+            if (mkt.get("key") or "") != "h2h":
+                continue
+            for o in mkt.get("outcomes") or []:
+                if isinstance(o, dict) and o.get("price") is not None:
+                    return True
+    return False
+
+
+def _events_have_h2h_prices(events: list[dict]) -> bool:
+    return any(_odds_event_has_h2h_price(e) for e in events if isinstance(e, dict))
+
+
+def _bfo_snapshot_has_filled_odds(snapshot: dict | None) -> bool:
+    if not snapshot:
+        return False
+    for f in snapshot.get("fights") or []:
+        if not isinstance(f, dict):
+            continue
+        if (f.get("american_a") or "").strip() and (f.get("american_b") or "").strip():
+            return True
+    return False
+
+
+def _select_rizin_odds_auto() -> dict:
+    """The Odds API → BFO の順で、いま数値が取れる経路を選ぶ（送信はしない）。"""
+    load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    key = (os.getenv("ODDS_API_KEY") or "").strip()
+    api_events: list[dict] | None = None
+    api_err: str | None = None
+
+    if key:
+        try:
+            api_events = fetch_rizin_odds_events(key)
+            if api_events and _events_have_h2h_prices(api_events):
+                return {"final": "api", "events": api_events, "snapshot": None}
+        except Exception as exc:
+            api_err = str(exc)
+            api_events = []
+
+    snap: dict | None = None
+    try:
+        snap = fetch_bfo_rizin_snapshot()
+    except Exception:
+        snap = None
+
+    if snap and _bfo_snapshot_has_filled_odds(snap):
+        return {"final": "bfo", "events": None, "snapshot": snap, "note": api_err or ""}
+
+    if api_events and len(api_events) > 0:
+        return {"final": "api", "events": api_events, "snapshot": None, "note": api_err or ""}
+
+    if snap:
+        return {"final": "bfo", "events": None, "snapshot": snap, "note": api_err or ""}
+
+    if key:
+        return {"final": "api", "events": api_events or [], "snapshot": None, "note": api_err or ""}
+
+    return {"final": "bfo", "events": None, "snapshot": None}
 
 
 def _bfo_book_priority_list() -> list[str]:
@@ -1173,7 +1256,9 @@ def _build_single_match_embed(event: dict) -> dict:
     }
     if desc_parts:
         embed["description"] = "\n".join(desc_parts)[:4096]
-    embed["footer"] = {"text": "The Odds API · BetOnline.ag · MMA 勝敗（decimal→〇.〇〇倍）"}
+    embed["footer"] = {
+        "text": f"The Odds API · {_odds_primary_book_label()} · MMA 勝敗（decimal→〇.〇〇倍）",
+    }
     return embed
 
 
@@ -1217,18 +1302,19 @@ def send_rizin_odds_to_discord(events: list[dict]) -> None:
                 "・**ODDS_FETCH_MODE=regions** にすると regions ベース取得に戻します（**ODDS_REGIONS**）"
             )[:4096],
             "color": 0x95A5A6,
-            "footer": {"text": "The Odds API · BetOnline.ag"},
+            "footer": {"text": f"The Odds API · {_odds_primary_book_label()}"},
         }
         _post_discord_webhook_json(webhook_url, {"embeds": [embed]})
         print("RIZIN オッズ: 該当なしを Discord に通知しました")
         return
 
     embeds = build_rizin_odds_discord_embeds(events)
+    bl = _odds_primary_book_label()
     for i in range(0, len(embeds), DISCORD_MAX_EMBEDS_PER_MESSAGE):
         chunk = embeds[i : i + DISCORD_MAX_EMBEDS_PER_MESSAGE]
         payload: dict = {"embeds": chunk}
         if i == 0:
-            payload["content"] = "📊 **RIZIN オッズ更新**（BetOnline.ag · 〇.〇〇倍表記）"
+            payload["content"] = f"📊 **RIZIN オッズ更新**（The Odds API · {bl} · 〇.〇〇倍表記）"
         _post_discord_webhook_json(webhook_url, payload)
         print(f"RIZIN オッズ Discord 送信完了 ({i // DISCORD_MAX_EMBEDS_PER_MESSAGE + 1} 通目・embed {len(chunk)} 件)")
         time.sleep(0.5)
@@ -1241,9 +1327,10 @@ def _post_discord_webhook_json(webhook_url: str, payload: dict) -> None:
 
 
 def fetch_and_send_rizin_odds() -> dict:
-    """オッズ取得 → Discord Embed 通知。既定は Best Fight Odds（`ODDS_PROVIDER=the_odds_api` で The Odds API）。"""
+    """オッズ取得 → Discord Embed 通知。既定 `auto` は API（キーあり）→ BFO の順で数値が取れる経路を採用。"""
     load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
     prov = _odds_provider_normalized()
+
     if prov == "bfo":
         try:
             snap = fetch_bfo_rizin_snapshot()
@@ -1258,18 +1345,47 @@ def fetch_and_send_rizin_odds() -> dict:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    key = os.getenv("ODDS_API_KEY") or ""
-    if not key.strip():
-        return {"ok": False, "error": "ODDS_API_KEY が未設定です（the_odds_api モード）。"}
-    events: list[dict] = []
+    if prov == "the_odds_api":
+        key = os.getenv("ODDS_API_KEY") or ""
+        if not key.strip():
+            return {"ok": False, "error": "ODDS_API_KEY が未設定です（the_odds_api モード）。"}
+        try:
+            events = fetch_rizin_odds_events(key.strip())
+            send_rizin_odds_to_discord(events)
+        except requests.HTTPError as e:
+            return {
+                "ok": False,
+                "error": f"odds api http: {e.response.status_code if e.response else e}",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "event_count": len(events), "source": "the-odds-api.com"}
+
+    # auto
     try:
-        events = fetch_rizin_odds_events(key.strip())
-        send_rizin_odds_to_discord(events)
+        sel = _select_rizin_odds_auto()
+        if sel["final"] == "api":
+            send_rizin_odds_to_discord(sel["events"] or [])
+            return {
+                "ok": True,
+                "provider": "the_odds_api",
+                "event_count": len(sel["events"] or []),
+                "source": "the-odds-api.com",
+            }
+        send_bfo_rizin_to_discord(sel.get("snapshot"))
+        return {
+            "ok": True,
+            "provider": "best_fight_odds",
+            "fight_count": len((sel.get("snapshot") or {}).get("fights") or []),
+            "source": "bestfightodds.com",
+        }
     except requests.HTTPError as e:
-        return {"ok": False, "error": f"odds api http: {e.response.status_code if e.response else e}"}
+        return {
+            "ok": False,
+            "error": f"odds api http: {e.response.status_code if e.response else e}",
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
-    return {"ok": True, "event_count": len(events), "source": "the-odds-api.com"}
 
 
 # ── Discord 送信 ──────────────────────────────────────
@@ -1589,7 +1705,7 @@ def main():
     parser.add_argument(
         "--odds-only",
         action="store_true",
-        help="オッズのみ取得して Discord に送る（既定: Best Fight Odds / ODDS_PROVIDER で切替）",
+        help="オッズのみ取得して Discord に送る（既定: auto＝API優先→BFO / ODDS_PROVIDER で切替）",
     )
     parser.add_argument(
         "--news-limit",
@@ -1611,6 +1727,18 @@ def main():
 
     if args.odds_only:
         prov = _odds_provider_normalized()
+        if args.send:
+            try:
+                r = fetch_and_send_rizin_odds()
+                print(r)
+                if r.get("ok"):
+                    print("\nRIZIN オッズの送信が完了しました。")
+                else:
+                    print(f"\n失敗: {r.get('error')}")
+            except Exception as exc:
+                print(f"送信エラー: {exc}")
+            return
+
         if prov == "bfo":
             print(f"{BFO_SITE_NAME} から RIZIN カードを取得中...")
             try:
@@ -1619,37 +1747,41 @@ def main():
                 print(f"取得エラー: {exc}")
                 return
             display_bfo_rizin_preview(snap)
-            if args.send:
-                print("Discord に送信中（オッズのみ・Embed）...")
-                try:
-                    send_bfo_rizin_to_discord(snap)
-                    print("\nRIZIN オッズの送信が完了しました。")
-                except Exception as exc:
-                    print(f"送信エラー: {exc}")
-            else:
-                print("\n※ 確認のみ。送信するには: python main.py --send --odds-only")
+            print("\n※ 送信: python main.py --send --odds-only")
             return
 
-        key = (os.getenv("ODDS_API_KEY") or "").strip()
-        if not key:
-            print("ODDS_API_KEY が未設定です（the_odds_api モード）。")
+        if prov == "the_odds_api":
+            key = (os.getenv("ODDS_API_KEY") or "").strip()
+            if not key:
+                print("ODDS_API_KEY が未設定です（the_odds_api モード）。")
+                return
+            print(f"The Odds API から MMA オッズを取得中（{_odds_primary_book_label()}）...")
+            try:
+                events = fetch_rizin_odds_events(key)
+            except Exception as exc:
+                print(f"取得エラー: {exc}")
+                return
+            display_rizin_odds_preview(events)
+            print("\n※ 送信: python main.py --send --odds-only")
             return
-        print("The Odds API から MMA オッズを取得中（BetOnline.ag のみ）...")
+
+        # auto — プレビューは採用経路を表示
+        print("オッズ取得（auto: The Odds API → Best Fight Odds）...")
         try:
-            events = fetch_rizin_odds_events(key)
+            sel = _select_rizin_odds_auto()
         except Exception as exc:
             print(f"取得エラー: {exc}")
             return
-        display_rizin_odds_preview(events)
-        if args.send:
-            print("Discord に送信中（オッズのみ・Embed）...")
-            try:
-                send_rizin_odds_to_discord(events)
-                print("\nRIZIN オッズの送信が完了しました。")
-            except Exception as exc:
-                print(f"送信エラー: {exc}")
+        if sel["final"] == "api":
+            ev = sel["events"] or []
+            print(f"→ 採用: The Odds API · {len(ev)} 試合（{_odds_primary_book_label()}）")
+            display_rizin_odds_preview(ev)
         else:
-            print("\n※ 確認のみ。送信するには: python main.py --send --odds-only")
+            print(f"→ 採用: {BFO_SITE_NAME}")
+            display_bfo_rizin_preview(sel.get("snapshot"))
+        if sel.get("note"):
+            print(f"（API 側メモ: {sel['note']}）")
+        print("\n※ 送信: python main.py --send --odds-only")
         return
 
     if args.youtube_only:
