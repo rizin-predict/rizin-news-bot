@@ -801,6 +801,13 @@ def _american_text_to_bairitsu(s: str) -> str:
     return _decimal_price_to_bairitsu(_american_int_to_decimal(ai))
 
 
+def _american_text_to_decimal_float(s: str) -> float | None:
+    ai = _parse_american_int(s)
+    if ai is None:
+        return None
+    return _american_int_to_decimal(ai)
+
+
 def _bfo_header_labels(ot) -> list[str]:
     rows = ot.select("thead tr")
     if not rows:
@@ -920,8 +927,8 @@ def build_bfo_discord_embeds(snapshot: dict) -> list[dict]:
     if date_label:
         desc_parts.append(f"**開催日（サイト表記）:** {date_label}")
     desc_parts.append(
-        "**表示ルール:** 表のスポーツブック列を1つだけ選び（環境変数 `ODDS_BFO_BOOK_PRIORITY` で優先順）、"
-        "勝敗マネーラインを **〇.〇〇倍**（decimal）に換算して表示しています。"
+        "**表示:** 〇=本命（低オッズ）△=対戦相手（高オッズ）。"
+        "列は `ODDS_BFO_BOOK_PRIORITY` で優先。"
     )
 
     embed: dict = {
@@ -930,7 +937,7 @@ def build_bfo_discord_embeds(snapshot: dict) -> list[dict]:
         "color": 0x2ECC71,
         "fields": [],
         "footer": {
-            "text": f"{site} · アメリカンオッズ→払戻倍率換算 · 引用列は各対戦で自動選択",
+            "text": f"{site} · 〇=本命 △=対戦相手 · アメリカン→decimal",
         },
     }
 
@@ -939,12 +946,11 @@ def build_bfo_discord_embeds(snapshot: dict) -> list[dict]:
         fb = (f.get("fighter_b") or "?").replace("**", "＊＊")
         book = (f.get("sportsbook_column") or "").replace("**", "＊＊")
         aa, ab = f.get("american_a") or "", f.get("american_b") or ""
-        ba = _american_text_to_bairitsu(aa)
-        bb = _american_text_to_bairitsu(ab)
+        da = _american_text_to_decimal_float(aa)
+        db = _american_text_to_decimal_float(ab)
         lines = [
             f"**参照ブック列:** {book}",
-            f"{fa}: **{ba}**",
-            f"{fb}: **{bb}**",
+            _marufu_pair_text(fa, da, fb, db),
         ]
         if aa or ab:
             lines.append(f"_American: {aa or '—'} / {ab or '—'}_")
@@ -1199,19 +1205,87 @@ def _decimal_price_to_bairitsu(price) -> str:
         return f"{s}倍" if s else "—"
 
 
-def _outcomes_to_decimal_lines(outcomes: list) -> str:
-    """h2h outcomes を「選手名: **〇.〇〇倍**」形式の行に。"""
-    lines: list[str] = []
+def _norm_name(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").strip()).lower()
+
+
+def _h2h_decimal_pair_for_sides(
+    home_team: str, away_team: str, outcomes: list,
+) -> tuple[float | None, float | None]:
+    """home / away に対応する decimal オッズ（名前照合、失敗時は先頭2件）。"""
+    hp: float | None = None
+    ap: float | None = None
+    hl = _norm_name(home_team)
+    al = _norm_name(away_team)
     for o in outcomes or []:
-        if not isinstance(o, dict):
+        if not isinstance(o, dict) or o.get("price") is None:
             continue
-        name = (o.get("name") or "?").replace("**", "＊＊")
-        price = o.get("price")
-        if price is None:
+        try:
+            pv = float(o["price"])
+        except (TypeError, ValueError):
             continue
-        bai = _decimal_price_to_bairitsu(price)
-        lines.append(f"{name}: **{bai}**")
-    return "\n".join(lines) if lines else "—"
+        n = _norm_name(o.get("name") or "")
+        if not n:
+            continue
+        if hl and (hl == n or hl in n or n in hl):
+            hp = pv
+        elif al and (al == n or al in n or n in al):
+            ap = pv
+    if hp is not None and ap is not None:
+        return hp, ap
+    vals: list[float] = []
+    for o in outcomes or []:
+        if not isinstance(o, dict) or o.get("price") is None:
+            continue
+        try:
+            vals.append(float(o["price"]))
+        except (TypeError, ValueError):
+            continue
+        if len(vals) >= 2:
+            break
+    if hp is None and len(vals) >= 1:
+        hp = vals[0]
+    if ap is None:
+        if len(vals) >= 2:
+            ap = vals[1]
+        elif len(vals) == 1 and hp is None:
+            hp = vals[0]
+    return hp, ap
+
+
+def _marufu_pair_text(
+    name_first: str,
+    dec_first: float | None,
+    name_second: str,
+    dec_second: float | None,
+) -> str:
+    """2行。並びは常に第1選手→第2選手。低オッズ（本命）に〇、高オッズに△。"""
+    n1 = (name_first or "?").replace("**", "＊＊")
+    n2 = (name_second or "?").replace("**", "＊＊")
+
+    def value_part(p: float | None) -> str:
+        if p is None:
+            return "—"
+        return f"{round(float(p), 2):.2f}倍"
+
+    if dec_first is None or dec_second is None:
+        s1, s2 = "〇", "△"
+    elif abs(dec_first - dec_second) < 1e-9:
+        s1, s2 = "〇", "△"
+    elif dec_first < dec_second:
+        s1, s2 = "〇", "△"
+    else:
+        s1, s2 = "△", "〇"
+
+    return f"{s1}{n1}: {value_part(dec_first)}\n{s2}{n2}: {value_part(dec_second)}"
+
+
+def _outcomes_to_marufu_block(home_team: str, away_team: str, outcomes: list) -> str:
+    """h2h を 〇△2行テキストに。"""
+    hp, ap = _h2h_decimal_pair_for_sides(home_team, away_team, outcomes)
+    h = (home_team or "?").replace("**", "＊＊")
+    a = (away_team or "?").replace("**", "＊＊")
+    return _marufu_pair_text(h, hp, a, ap)
 
 
 def _build_single_match_embed(event: dict) -> dict:
@@ -1235,8 +1309,8 @@ def _build_single_match_embed(event: dict) -> dict:
                 continue
             if (mkt.get("key") or "") != "h2h":
                 continue
-            body = _outcomes_to_decimal_lines(mkt.get("outcomes") or [])
-            if not body:
+            body = _outcomes_to_marufu_block(home, away, mkt.get("outcomes") or [])
+            if not body.strip():
                 continue
             # Discord field: name <=256, value <=1024
             fname = btitle[:256]
@@ -1257,7 +1331,7 @@ def _build_single_match_embed(event: dict) -> dict:
     if desc_parts:
         embed["description"] = "\n".join(desc_parts)[:4096]
     embed["footer"] = {
-        "text": f"The Odds API · {_odds_primary_book_label()} · MMA 勝敗（decimal→〇.〇〇倍）",
+        "text": f"The Odds API · {_odds_primary_book_label()} · 〇=本命（低オッズ）△=対戦相手（高オッズ）",
     }
     return embed
 
