@@ -3,9 +3,11 @@
 Googleニュース RSS（RIZIN）で最大15件、YouTube Data API v3 で最新動画を取得する。
 
 - Discord: WEB記事（見出し＋リンク・最大15件・2000字以内になるよう分割）→ YouTube（最大15件・同様）。`--youtube-only` で YouTube のみ
+- The Odds API: MMA オッズ（既定ブック: BetOnline.ag）から RIZIN 試合を抽出し Discord Embed で通知。`fetch_rizin_odds_events` で単体取得、`fetch_and_send_rizin_odds` で通知まで。`--odds-only` は CLI
+- 記事 / YouTube の配信件数は `--news-limit` / `--youtube-limit` または API・UI の JSON で指定（上限は NEWS_LIMIT_CAP / YOUTUBE_LIMIT_CAP）
 - ニュースは常に RSS 上の最新15件（過去送信との重複は問わない）。同一フィード内の重複キーのみ除外
 - 重複送信 OK（送信履歴ファイルは使わない）
-- .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY
+- .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY / ODDS_API_KEY（RIZIN オッズ通知用）
 """
 
 import os
@@ -25,6 +27,9 @@ from dotenv import load_dotenv
 # ── 設定 ────────────────────────────────────────────
 RSS_URL     = "https://news.google.com/rss/search?q=RIZIN&hl=ja&gl=JP&ceid=JP:ja"
 MAX_ITEMS   = 15
+# 指定時の上限（API / UI / CLI でこれ以上は切り詰め）
+NEWS_LIMIT_CAP = 50
+YOUTUBE_LIMIT_CAP = 50
 # Webhook content は最大2000文字。長いリダイレクトURL対策で動的分割時の目安
 DISCORD_MAX_CONTENT_LENGTH = 2000
 # 見出し・通番表記のぶんを除き、本文はこの文字数を目安にチャンクする
@@ -40,7 +45,7 @@ PARENT_TAGS = "#RIZIN #格闘技 #MMA #総合格闘技 #RIZIN53"
 # YouTube Data API v3（search.list / 最新動画）
 YOUTUBE_SEARCH_QUERY = "RIZIN"
 # 返す本数（除外後にこの件数になるまで API をページング）
-YOUTUBE_MAX_RESULTS = 15
+YOUTUBE_MAX_RESULTS = 15  # 既定の YouTube 取得件数（指定なし時）
 # 1回の search.list で取る上限（除外分を見込んで多めに）
 YOUTUBE_SEARCH_PAGE_SIZE = 50
 # 直近送信分など除外する videoId（空なら除外なし・重複許可で最新だけ取る場合は空推奨）
@@ -55,6 +60,38 @@ YOUTUBE_EXCLUDE_TITLE_KEYWORDS = (
     "ショート",
     "#short",
 )
+
+# The Odds API v4（MMA / RIZIN オッズ）
+ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports/mma_mixed_martial_arts/odds"
+# ブック指定時は regions より優先される（カンマ区切りで複数可）
+# BetOnline.ag: https://the-odds-api.com/sports-odds-data/bookmaker-apis.html
+ODDS_BOOKMAKER_KEYS = "betonlineag"
+ODDS_MARKETS = "h2h"
+ODDS_FORMAT = "decimal"
+# Discord: 1 メッセージあたり最大 10 embeds
+DISCORD_MAX_EMBEDS_PER_MESSAGE = 10
+
+
+def clamp_news_limit(n: int | None) -> int:
+    """配信する記事件数。未指定時は MAX_ITEMS。"""
+    if n is None:
+        return MAX_ITEMS
+    try:
+        v = int(n)
+    except (TypeError, ValueError):
+        return MAX_ITEMS
+    return max(1, min(v, NEWS_LIMIT_CAP))
+
+
+def clamp_youtube_limit(n: int | None) -> int:
+    """配信する YouTube 件数。未指定時は YOUTUBE_MAX_RESULTS。"""
+    if n is None:
+        return YOUTUBE_MAX_RESULTS
+    try:
+        v = int(n)
+    except (TypeError, ValueError):
+        return YOUTUBE_MAX_RESULTS
+    return max(1, min(v, YOUTUBE_LIMIT_CAP))
 
 
 # ── X 文字数カウント ──────────────────────────────────
@@ -207,8 +244,9 @@ def _rss_media_name(full_title: str, feed_source) -> str:
     return ""
 
 
-def fetch_new_entries(sorted_entries) -> list[dict]:
-    """過去送信は見ず、RSS の新しい順に最大 MAX_ITEMS 件。同一内容の重複キーのみ除外。"""
+def fetch_new_entries(sorted_entries, *, max_items: int | None = None) -> list[dict]:
+    """過去送信は見ず、RSS の新しい順に最大 max_items 件（未指定時は MAX_ITEMS）。同一内容の重複キーのみ除外。"""
+    limit = clamp_news_limit(max_items)
     entries = []
     seen_clean: set[str] = set()
 
@@ -235,19 +273,21 @@ def fetch_new_entries(sorted_entries) -> list[dict]:
             )
             seen_clean.add(key)
 
-        if len(entries) >= MAX_ITEMS:
+        if len(entries) >= limit:
             break
     return entries
 
 
 # ── YouTube Data API v3 ───────────────────────────────
-def fetch_youtube_latest_videos(api_key: str) -> list[dict]:
-    """キーワード検索で動画のみ・日付降順。除外 ID を飛ばし最大 YOUTUBE_MAX_RESULTS 件。"""
+def fetch_youtube_latest_videos(api_key: str, *, max_results: int | None = None) -> list[dict]:
+    """キーワード検索で動画のみ・日付降順。除外 ID を飛ばし最大 max_results 件（未指定時は YOUTUBE_MAX_RESULTS）。"""
     from googleapiclient.discovery import build
     from googleapiclient.errors import HttpError
 
     if not api_key or not str(api_key).strip():
         return []
+
+    target_n = clamp_youtube_limit(max_results)
 
     try:
         youtube = build("youtube", "v3", developerKey=api_key, cache_discovery=False)
@@ -290,7 +330,7 @@ def fetch_youtube_latest_videos(api_key: str) -> list[dict]:
     next_token: str | None = None
 
     try:
-        while len(out) < YOUTUBE_MAX_RESULTS:
+        while len(out) < target_n:
             req = youtube.search().list(
                 part="snippet",
                 q=YOUTUBE_SEARCH_QUERY,
@@ -335,10 +375,10 @@ def fetch_youtube_latest_videos(api_key: str) -> list[dict]:
                         "channel_title": channel_title,
                     }
                 )
-                if len(out) >= YOUTUBE_MAX_RESULTS:
+                if len(out) >= target_n:
                     break
             next_token = res.get("nextPageToken")
-            if not next_token or len(out) >= YOUTUBE_MAX_RESULTS:
+            if not next_token or len(out) >= target_n:
                 break
     except HttpError as e:
         print(f"YouTube API エラー: {e}")
@@ -602,6 +642,218 @@ def display_youtube(videos: list[dict]) -> None:
     print()
 
 
+# ── The Odds API（MMA / RIZIN）──────────────────────────
+def _text_has_rizin(s: str) -> bool:
+    return "RIZIN" in (s or "").upper()
+
+
+def _event_matches_rizin_filter(event: dict) -> bool:
+    """ブックメーカー名・キー、または対戦カード名に RIZIN が含まれる試合のみ。"""
+    home = event.get("home_team") or ""
+    away = event.get("away_team") or ""
+    if _text_has_rizin(home) or _text_has_rizin(away):
+        return True
+    for bm in event.get("bookmakers") or []:
+        if _text_has_rizin(bm.get("title") or "") or _text_has_rizin(bm.get("key") or ""):
+            return True
+    return False
+
+
+def _odds_allowed_bookmaker_key_set() -> frozenset[str]:
+    return frozenset(
+        k.strip().lower()
+        for k in ODDS_BOOKMAKER_KEYS.split(",")
+        if k.strip()
+    )
+
+
+def fetch_rizin_odds_events(
+    api_key: str,
+    *,
+    bookmakers: str = ODDS_BOOKMAKER_KEYS,
+) -> list[dict]:
+    """The Odds API から MMA オッズを取得し、RIZIN 関連試合のみ返す（単体呼び出し可）。
+
+    `bookmakers` で指定したブックのみ取得（既定: BetOnline.ag）。Discord 送信は行わない。
+    """
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("api_key が空です。環境変数 ODDS_API_KEY を設定してください。")
+
+    bm = (bookmakers or ODDS_BOOKMAKER_KEYS).strip()
+    params = {
+        "apiKey": key,
+        "bookmakers": bm,
+        "markets": ODDS_MARKETS,
+        "oddsFormat": ODDS_FORMAT,
+    }
+    resp = requests.get(ODDS_API_BASE, params=params, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+    return [e for e in data if isinstance(e, dict) and _event_matches_rizin_filter(e)]
+
+
+def _fmt_commence_jp(iso: str) -> str:
+    if not iso:
+        return ""
+    try:
+        s = iso.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M (現地時刻)")
+    except (TypeError, ValueError):
+        return iso
+
+
+def _decimal_price_to_bairitsu(price) -> str:
+    """API の decimal オッズ（払戻倍率）を四捨五入して「〇.〇〇倍」の文字列にする。"""
+    try:
+        p = float(price)
+        p = round(p, 2)
+        return f"{p:.2f}倍"
+    except (TypeError, ValueError):
+        s = str(price).strip()
+        return f"{s}倍" if s else "—"
+
+
+def _outcomes_to_decimal_lines(outcomes: list) -> str:
+    """h2h outcomes を「選手名: **〇.〇〇倍**」形式の行に。"""
+    lines: list[str] = []
+    for o in outcomes or []:
+        if not isinstance(o, dict):
+            continue
+        name = (o.get("name") or "?").replace("**", "＊＊")
+        price = o.get("price")
+        if price is None:
+            continue
+        bai = _decimal_price_to_bairitsu(price)
+        lines.append(f"{name}: **{bai}**")
+    return "\n".join(lines) if lines else "—"
+
+
+def _build_single_match_embed(event: dict) -> dict:
+    """Discord Embed 1 件分（1 試合）。"""
+    home = (event.get("home_team") or "?").replace("**", "＊＊")
+    away = (event.get("away_team") or "?").replace("**", "＊＊")
+    commence = _fmt_commence_jp((event.get("commence_time") or "").strip())
+
+    allowed = _odds_allowed_bookmaker_key_set()
+    fields: list[dict] = []
+    for bm in event.get("bookmakers") or []:
+        if not isinstance(bm, dict):
+            continue
+        bk = (bm.get("key") or "").strip().lower()
+        if bk and bk not in allowed:
+            continue
+        btitle = (bm.get("title") or bm.get("key") or "book").strip()
+        btitle = btitle.replace("**", "＊＊")
+        for mkt in bm.get("markets") or []:
+            if not isinstance(mkt, dict):
+                continue
+            if (mkt.get("key") or "") != "h2h":
+                continue
+            body = _outcomes_to_decimal_lines(mkt.get("outcomes") or [])
+            if not body:
+                continue
+            # Discord field: name <=256, value <=1024
+            fname = btitle[:256]
+            fval = body[:1024]
+            fields.append({"name": fname, "value": fval, "inline": False})
+            break
+
+    desc_parts: list[str] = []
+    if commence:
+        desc_parts.append(f"**開始:** {commence}")
+    if not fields:
+        desc_parts.append("*h2h（勝敗）オッズ行が取得できませんでした。*")
+    embed: dict = {
+        "title": f"🥊 {home} vs {away}",
+        "color": 0xE67E22,
+        "fields": fields[:25],
+    }
+    if desc_parts:
+        embed["description"] = "\n".join(desc_parts)[:4096]
+    embed["footer"] = {"text": "The Odds API · BetOnline.ag · MMA 勝敗（decimal→〇.〇〇倍）"}
+    return embed
+
+
+def build_rizin_odds_discord_embeds(events: list[dict]) -> list[dict]:
+    """フィルタ済みイベントから Discord embed 辞書のリストを生成する。"""
+    return [_build_single_match_embed(e) for e in events if isinstance(e, dict)]
+
+
+def display_rizin_odds_preview(events: list[dict]) -> None:
+    """ターミナルに RIZIN 該当試合の一覧を表示する。"""
+    if not events:
+        print("RIZIN に該当するオッズ試合はありませんでした。")
+        return
+    print(SEP)
+    print(f"【RIZIN オッズプレビュー】The Odds API · {len(events)} 試合")
+    print(SEP)
+    for i, ev in enumerate(events, 1):
+        h = ev.get("home_team") or "?"
+        a = ev.get("away_team") or "?"
+        print(f"  {i}. {h} vs {a}")
+    print()
+
+
+def send_rizin_odds_to_discord(events: list[dict]) -> None:
+    """RIZIN オッズを Discord Embed で送信する。"""
+    import time
+
+    load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    webhook_url = os.getenv("DISCORD_WEBHOOK_URL")
+    if not webhook_url:
+        raise ValueError(".env に DISCORD_WEBHOOK_URL が設定されていません。")
+
+    if not events:
+        embed = {
+            "title": "📊 RIZIN オッズ（MMA）",
+            "description": "現在、条件に合致する RIZIN のオッズはありませんでした。",
+            "color": 0x95A5A6,
+            "footer": {"text": "The Odds API · BetOnline.ag"},
+        }
+        _post_discord_webhook_json(webhook_url, {"embeds": [embed]})
+        print("RIZIN オッズ: 該当なしを Discord に通知しました")
+        return
+
+    embeds = build_rizin_odds_discord_embeds(events)
+    for i in range(0, len(embeds), DISCORD_MAX_EMBEDS_PER_MESSAGE):
+        chunk = embeds[i : i + DISCORD_MAX_EMBEDS_PER_MESSAGE]
+        payload: dict = {"embeds": chunk}
+        if i == 0:
+            payload["content"] = "📊 **RIZIN オッズ更新**（BetOnline.ag · 〇.〇〇倍表記）"
+        _post_discord_webhook_json(webhook_url, payload)
+        print(f"RIZIN オッズ Discord 送信完了 ({i // DISCORD_MAX_EMBEDS_PER_MESSAGE + 1} 通目・embed {len(chunk)} 件)")
+        time.sleep(0.5)
+
+
+def _post_discord_webhook_json(webhook_url: str, payload: dict) -> None:
+    """Discord Webhook に JSON ボディ（embeds 可）を POST する。"""
+    resp = requests.post(webhook_url, json=payload, timeout=15)
+    resp.raise_for_status()
+
+
+def fetch_and_send_rizin_odds() -> dict:
+    """ODDS_API_KEY でオッズ取得 → Discord Embed 通知。YouTube 等とは独立。"""
+    load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    key = os.getenv("ODDS_API_KEY") or ""
+    if not key.strip():
+        return {"ok": False, "error": "ODDS_API_KEY が未設定です。"}
+    events: list[dict] = []
+    try:
+        events = fetch_rizin_odds_events(key.strip())
+        send_rizin_odds_to_discord(events)
+    except requests.HTTPError as e:
+        return {"ok": False, "error": f"odds api http: {e.response.status_code if e.response else e}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "event_count": len(events), "source": "the-odds-api.com"}
+
+
 # ── Discord 送信 ──────────────────────────────────────
 def _discord_shorten_url_line(url: str) -> str:
     """1 メッセージ内のリンク行用。極端に長い URL は省略（クリックできない場合あり）。"""
@@ -820,18 +1072,24 @@ def send_discord_rizin_digest(
         send_youtube_to_discord(youtube_videos)
 
 
-def run_digest_send() -> dict:
+def run_digest_send(
+    *,
+    news_limit: int | None = None,
+    youtube_limit: int | None = None,
+) -> dict:
     """RSS + YouTube を取得し Discord にフル配信する（CLI / Vercel API 用）。"""
     load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
     sorted_entries = get_sorted_rss_entries()
-    entries = fetch_new_entries(sorted_entries)
+    entries = fetch_new_entries(sorted_entries, max_items=news_limit)
     if not entries:
         return {"ok": False, "error": "no_news"}
 
     youtube_videos: list[dict] = []
     yt_key = os.getenv("YOUTUBE_API_KEY") or ""
     if yt_key.strip():
-        youtube_videos = fetch_youtube_latest_videos(yt_key)
+        youtube_videos = fetch_youtube_latest_videos(
+            yt_key, max_results=youtube_limit
+        )
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=5) as ex:
@@ -848,6 +1106,55 @@ def run_digest_send() -> dict:
         "ok": True,
         "news_count": len(entries),
         "youtube_count": len(youtube_videos),
+        "news_limit_applied": clamp_news_limit(news_limit),
+        "youtube_limit_applied": clamp_youtube_limit(youtube_limit),
+    }
+
+
+def run_news_only_send(*, news_limit: int | None = None) -> dict:
+    """Googleニュース（WEB記事）のみ取得して Discord に送る（CLI / Vercel API 用）。"""
+    load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    sorted_entries = get_sorted_rss_entries()
+    entries = fetch_new_entries(sorted_entries, max_items=news_limit)
+    if not entries:
+        return {"ok": False, "error": "no_news"}
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        resolved = list(ex.map(resolve_url, entries))
+    for e, url in zip(entries, resolved):
+        e["url"] = url
+
+    try:
+        send_news_to_discord(entries)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "news_count": len(entries),
+        "news_limit_applied": clamp_news_limit(news_limit),
+    }
+
+
+def run_youtube_only_send(*, youtube_limit: int | None = None) -> dict:
+    """YouTube のみ取得して Discord に送る（CLI / Vercel API 用）。"""
+    load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    yt_key = os.getenv("YOUTUBE_API_KEY") or ""
+    if not yt_key.strip():
+        return {"ok": False, "error": "YOUTUBE_API_KEY が未設定です。"}
+    youtube_videos = fetch_youtube_latest_videos(
+        yt_key, max_results=youtube_limit
+    )
+    if not youtube_videos:
+        return {"ok": False, "error": "no_youtube"}
+    try:
+        send_youtube_to_discord(youtube_videos)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return {
+        "ok": True,
+        "youtube_count": len(youtube_videos),
+        "youtube_limit_applied": clamp_youtube_limit(youtube_limit),
     }
 
 
@@ -861,17 +1168,62 @@ def main():
         action="store_true",
         help="YouTube のみ取得して Discord に送る（Googleニュースは送らない）",
     )
+    parser.add_argument(
+        "--odds-only",
+        action="store_true",
+        help="The Odds API の RIZIN（MMA）オッズのみ取得して Discord に送る",
+    )
+    parser.add_argument(
+        "--news-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"配信する記事の最大件数（1〜{NEWS_LIMIT_CAP}、省略時は {MAX_ITEMS}）",
+    )
+    parser.add_argument(
+        "--youtube-limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"配信する YouTube の最大件数（1〜{YOUTUBE_LIMIT_CAP}、省略時は {YOUTUBE_MAX_RESULTS}）",
+    )
     args = parser.parse_args()
 
     load_dotenv(dotenv_path=pathlib.Path(__file__).parent / ".env")
+
+    if args.odds_only:
+        key = (os.getenv("ODDS_API_KEY") or "").strip()
+        if not key:
+            print("ODDS_API_KEY が未設定です。")
+            return
+        print("The Odds API から MMA オッズを取得中（BetOnline.ag のみ）...")
+        try:
+            events = fetch_rizin_odds_events(key)
+        except Exception as exc:
+            print(f"取得エラー: {exc}")
+            return
+        display_rizin_odds_preview(events)
+        if args.send:
+            print("Discord に送信中（オッズのみ・Embed）...")
+            try:
+                send_rizin_odds_to_discord(events)
+                print("\nRIZIN オッズの送信が完了しました。")
+            except Exception as exc:
+                print(f"送信エラー: {exc}")
+        else:
+            print("\n※ 確認のみ。送信するには: python main.py --send --odds-only")
+        return
 
     if args.youtube_only:
         yt_key = os.getenv("YOUTUBE_API_KEY") or ""
         if not yt_key.strip():
             print("YOUTUBE_API_KEY が未設定です。")
             return
-        print("YouTube を取得中（除外IDをスキップし最大15件）...")
-        youtube_videos = fetch_youtube_latest_videos(yt_key)
+        nyt = clamp_youtube_limit(args.youtube_limit)
+        print(f"YouTube を取得中（除外IDをスキップし最大{nyt}件）...")
+        youtube_videos = fetch_youtube_latest_videos(
+            yt_key, max_results=args.youtube_limit
+        )
         if not youtube_videos:
             print("YouTube 動画を取得できませんでした。")
             return
@@ -886,7 +1238,7 @@ def main():
 
     print("RSS を取得中...")
     sorted_entries = get_sorted_rss_entries()
-    entries = fetch_new_entries(sorted_entries)
+    entries = fetch_new_entries(sorted_entries, max_items=args.news_limit)
 
     if not entries:
         print("新着ニュースはありませんでした。")
@@ -895,8 +1247,11 @@ def main():
     youtube_videos: list[dict] = []
     yt_key = os.getenv("YOUTUBE_API_KEY") or ""
     if yt_key.strip():
-        print("YouTube を取得中...")
-        youtube_videos = fetch_youtube_latest_videos(yt_key)
+        nyt = clamp_youtube_limit(args.youtube_limit)
+        print(f"YouTube を取得中（最大{nyt}件）...")
+        youtube_videos = fetch_youtube_latest_videos(
+            yt_key, max_results=args.youtube_limit
+        )
     else:
         print("（YOUTUBE_API_KEY 未設定のため YouTube はスキップ）")
 

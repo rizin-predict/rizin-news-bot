@@ -7,46 +7,76 @@
   <style>
     body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 2rem auto; padding: 0 1rem; }
     label { display: block; margin-top: 1rem; font-weight: 600; }
-    input { width: 100%; padding: 0.6rem; box-sizing: border-box; margin-top: 0.25rem; }
-    button { margin-top: 1.25rem; width: 100%; padding: 0.85rem; font-size: 1rem; cursor: pointer; background: #5865f2; color: #fff; border: none; border-radius: 8px; }
+    input[type="password"], input[type="number"] { width: 100%; padding: 0.6rem; box-sizing: border-box; margin-top: 0.25rem; }
+    button { margin-top: 1rem; width: 100%; padding: 0.85rem; font-size: 1rem; cursor: pointer; color: #fff; border: none; border-radius: 8px; }
+    button.btn-news { background: #5865f2; margin-top: 1.25rem; }
+    button.btn-youtube { background: #c4302b; }
+    button.btn-odds { background: #248046; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     pre { background: #f4f4f5; padding: 1rem; border-radius: 8px; overflow: auto; font-size: 0.85rem; white-space: pre-wrap; }
     .hint { font-size: 0.85rem; color: #666; margin-top: 0.5rem; }
+    .row-limit { margin-top: 0.75rem; }
   </style>
 </head>
 <body>
   <h1>RIZIN ニュース配信</h1>
-  <p>手動で Discord に送ります（記事15件 + YouTube 15件）。</p>
+  <p>手動で Discord に送ります。配信内容はボタンごとに分かれています。</p>
   <label for="secret">APP_SECRET（Vercel に設定した値）</label>
   <input id="secret" type="password" autocomplete="current-password" placeholder="Bearer 用の秘密文字列" />
-  <p class="hint">環境変数 APP_SECRET と同じ値を入力してください。</p>
-  <button type="button" id="btn">配信する</button>
+  <p class="hint">環境変数 APP_SECRET と同じ値を入力してください。YouTube には <code>YOUTUBE_API_KEY</code>、オッズには <code>ODDS_API_KEY</code> が Vercel に必要です。</p>
+
+  <div class="row-limit">
+    <label for="news-limit">記事の配信件数（1〜50）</label>
+    <input id="news-limit" type="number" min="1" max="50" value="15" />
+  </div>
+  <div class="row-limit">
+    <label for="youtube-limit">YouTube の配信件数（1〜50）</label>
+    <input id="youtube-limit" type="number" min="1" max="50" value="15" />
+  </div>
+
+  <button type="button" id="btn-news" class="btn-news">最新記事を配信</button>
+  <button type="button" id="btn-youtube" class="btn-youtube">最新YouTubeを配信</button>
+  <button type="button" id="btn-odds" class="btn-odds">最新オッズを配信</button>
   <p class="hint" id="msg"></p>
   <pre id="out" hidden></pre>
 
   <script>
-    const btn = document.getElementById("btn");
+    const btnNews = document.getElementById("btn-news");
+    const btnYoutube = document.getElementById("btn-youtube");
+    const btnOdds = document.getElementById("btn-odds");
     const msg = document.getElementById("msg");
     const out = document.getElementById("out");
     const secret = document.getElementById("secret");
+    const buttons = [btnNews, btnYoutube, btnOdds];
 
-    btn.addEventListener("click", async () => {
+    function clampLimit(id) {
+      const el = document.getElementById(id);
+      const v = parseInt(el.value, 10);
+      if (!Number.isFinite(v)) return 15;
+      return Math.min(50, Math.max(1, v));
+    }
+
+    async function postAuthorized(path, statusLabel, jsonBody) {
       const t = secret.value.trim();
       if (!t) {
         msg.textContent = "APP_SECRET を入力してください。";
         return;
       }
-      msg.textContent = "送信中…";
+      msg.textContent = statusLabel;
       out.hidden = true;
-      btn.disabled = true;
+      buttons.forEach((b) => { b.disabled = true; });
       try {
-        const r = await fetch("/api/send", {
+        const opts = {
           method: "POST",
           headers: {
             "Authorization": "Bearer " + t,
             "Content-Type": "application/json",
           },
-        });
+        };
+        if (jsonBody !== undefined) {
+          opts.body = JSON.stringify(jsonBody);
+        }
+        const r = await fetch(path, opts);
         const text = await r.text();
         let body;
         try { body = JSON.parse(text); } catch { body = text; }
@@ -56,9 +86,13 @@
       } catch (e) {
         msg.textContent = "通信エラー: " + e.message;
       } finally {
-        btn.disabled = false;
+        buttons.forEach((b) => { b.disabled = false; });
       }
-    });
+    }
+
+    btnNews.addEventListener("click", () => postAuthorized("/api/news", "最新記事を送信中…", { news_limit: clampLimit("news-limit") }));
+    btnYoutube.addEventListener("click", () => postAuthorized("/api/youtube", "YouTube を送信中…", { youtube_limit: clampLimit("youtube-limit") }));
+    btnOdds.addEventListener("click", () => postAuthorized("/api/odds", "オッズを送信中…"));
   </script>
 </body>
 </html>

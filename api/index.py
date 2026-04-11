@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Vercel 上の FastAPI。手動配信 POST /send、定期 Cron GET /cron。
+Vercel 上の FastAPI。
+- 手動: POST /news（記事のみ）/youtube（YouTube のみ）/odds（オッズのみ）、POST /send（記事+YouTube 一括・互換用）
+- 定期: GET /cron（記事+YouTube 一括）
 """
 import os
 import sys
@@ -10,11 +12,41 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import Body, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
 
 import main as rizin_main
 
 app = FastAPI(title="RIZIN News Bot")
+
+
+class NewsBody(BaseModel):
+    news_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=rizin_main.NEWS_LIMIT_CAP,
+    )
+
+
+class YoutubeBody(BaseModel):
+    youtube_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=rizin_main.YOUTUBE_LIMIT_CAP,
+    )
+
+
+class DigestBody(BaseModel):
+    news_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=rizin_main.NEWS_LIMIT_CAP,
+    )
+    youtube_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=rizin_main.YOUTUBE_LIMIT_CAP,
+    )
 
 
 def _verify_bearer(authorization: str | None) -> None:
@@ -39,10 +71,43 @@ def cron_digest(authorization: str | None = Header(None)):
 
 
 @app.post("/send")
-def send_digest(authorization: str | None = Header(None)):
-    """手動配信（スマホ等）。Authorization: Bearer <APP_SECRET>"""
+def send_digest(
+    authorization: str | None = Header(None),
+    body: DigestBody = Body(default_factory=DigestBody),
+):
+    """従来どおり: ニュース + YouTube のフル配信。JSON で件数指定可（省略時は既定値）。"""
     _verify_bearer(authorization)
-    return rizin_main.run_digest_send()
+    return rizin_main.run_digest_send(
+        news_limit=body.news_limit,
+        youtube_limit=body.youtube_limit,
+    )
+
+
+@app.post("/news")
+def send_news_only(
+    authorization: str | None = Header(None),
+    body: NewsBody = Body(default_factory=NewsBody),
+):
+    """最新記事（Googleニュース）のみ Discord に配信。`news_limit` で件数（省略時は既定）。"""
+    _verify_bearer(authorization)
+    return rizin_main.run_news_only_send(news_limit=body.news_limit)
+
+
+@app.post("/youtube")
+def send_youtube_only(
+    authorization: str | None = Header(None),
+    body: YoutubeBody = Body(default_factory=YoutubeBody),
+):
+    """最新 YouTube のみ Discord に配信。`youtube_limit` で件数（省略時は既定）。"""
+    _verify_bearer(authorization)
+    return rizin_main.run_youtube_only_send(youtube_limit=body.youtube_limit)
+
+
+@app.post("/odds")
+def send_odds_only(authorization: str | None = Header(None)):
+    """最新オッズのみ（The Odds API）。Authorization: Bearer <APP_SECRET>"""
+    _verify_bearer(authorization)
+    return rizin_main.fetch_and_send_rizin_odds()
 
 
 @app.get("/health")
