@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-Vercel 上の FastAPI。
-- 手動: POST /news（記事のみ）/youtube（YouTube のみ）/odds（オッズのみ）、POST /send（記事+YouTube 一括・互換用）
-- 定期: GET /cron（記事+YouTube 一括）
+ローカル検証用の FastAPI 定義（例: uvicorn api.index:app）。
+
+本番 Vercel は `api/*.py` がファイル名ごとに 1 ルートになるため、
+実際のエンドポイントは api/send.py, api/news.py, api/youtube.py, api/odds.py, api/cron.py を参照。
 """
 import os
 import sys

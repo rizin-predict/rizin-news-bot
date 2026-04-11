@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""Vercel: POST /api/send → ニュース + YouTube 一括。JSON: news_limit / youtube_limit 省略可。"""
 import json
 import os
 import sys
@@ -30,6 +31,23 @@ def _is_authorized(token: str | None) -> bool:
     return (app_secret and token == app_secret) or (cron_secret and token == cron_secret)
 
 
+def _read_json_body(handler: BaseHTTPRequestHandler) -> dict:
+    try:
+        length = int(handler.headers.get("Content-Length", 0) or 0)
+    except (TypeError, ValueError):
+        length = 0
+    if length <= 0:
+        return {}
+    raw = handler.rfile.read(length)
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+
+
 class handler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, payload) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -40,7 +58,6 @@ class handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_OPTIONS(self):
-        # Same-origin usage; respond OK for preflight just in case.
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
@@ -53,6 +70,20 @@ class handler(BaseHTTPRequestHandler):
             self._send_json(401, {"detail": "Unauthorized"})
             return
 
-        result = rizin_main.run_digest_send()
-        self._send_json(200, result)
+        body = _read_json_body(self)
+        nl = body.get("news_limit")
+        yl = body.get("youtube_limit")
+        if nl is not None:
+            try:
+                nl = int(nl)
+            except (TypeError, ValueError):
+                nl = None
+        if yl is not None:
+            try:
+                yl = int(yl)
+            except (TypeError, ValueError):
+                yl = None
 
+        result = rizin_main.run_digest_send(news_limit=nl, youtube_limit=yl)
+        status = 200 if result.get("ok") else 500
+        self._send_json(status, result)
