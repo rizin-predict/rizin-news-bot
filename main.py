@@ -10,6 +10,7 @@ Googleニュース RSS（RIZIN）で最大15件、YouTube Data API v3 で最新�
 - .env: DISCORD_WEBHOOK_URL / YOUTUBE_API_KEY。オッズ: BFO はキー不要 / 第2ソース The Odds API 用に `ODDS_API_KEY`（`auto` かつ dual 時）
 """
 
+import difflib
 import os
 import pathlib
 import re
@@ -1099,6 +1100,22 @@ def _odds_norm_name(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip()).lower()
 
 
+def _bfo_name_for_api_match(raw: str) -> str:
+    """BFO 表記を API 突合用に整える（番号・括弧ニックネーム等を落とす）。"""
+    t = _bfo_clean_fighter_name(raw)
+    t = re.sub(r"\([^)]*\)", "", t)
+    t = re.sub(r"\[[^]]*\]", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _odds_name_similarity(a: str, b: str) -> float:
+    x = _odds_norm_name(a)
+    y = _odds_norm_name(b)
+    if not x or not y:
+        return 0.0
+    return float(difflib.SequenceMatcher(None, x, y).ratio())
+
+
 def _fighter_name_tokens(s: str) -> set[str]:
     t = _odds_norm_name(s)
     parts = re.split(r"[^\w\u3040-\u30ff\u3400-\u4dbf]+", t, flags=re.UNICODE)
@@ -1131,13 +1148,59 @@ def _fighter_loose_match(side: str, card_name: str) -> bool:
     return False
 
 
+def _bfo_fuzzy_ratio_min() -> float:
+    raw0 = (os.getenv("ODDS_BFO_NAME_FUZZY_RATIO") or "0.82").strip().lower()
+    if raw0 in ("0", "false", "no", "off"):
+        return 1.0
+    num = (os.getenv("ODDS_BFO_NAME_FUZZY_RATIO") or "0.82").strip() or "0.82"
+    try:
+        v = float(num)
+    except ValueError:
+        v = 0.82
+    if v <= 0:
+        return 1.0
+    return max(0.5, min(1.0, v))
+
+
 def _event_matches_bfo_fight_pair(event: dict, fa: str, fb: str) -> bool:
     h = event.get("home_team") or ""
     a = event.get("away_team") or ""
-    return (
+    if (
         (_fighter_loose_match(h, fa) and _fighter_loose_match(a, fb))
         or (_fighter_loose_match(h, fb) and _fighter_loose_match(a, fa))
-    )
+    ):
+        return True
+    thr = _bfo_fuzzy_ratio_min()
+    if thr >= 1.0:
+        return False
+    o1 = _odds_name_similarity(h, fa) >= thr and _odds_name_similarity(a, fb) >= thr
+    o2 = _odds_name_similarity(h, fb) >= thr and _odds_name_similarity(a, fa) >= thr
+    return o1 or o2
+
+
+def _diag_count_events_with_bfo_token_overlap(feed: list, fights: list[dict]) -> int:
+    """BFO 名から 3 文字以上のトークンが、feed のいずれかのイベントの対戦名に含まれる件数。"""
+    tokens: set[str] = set()
+    for f in fights:
+        if not isinstance(f, dict):
+            continue
+        for k in ("fighter_a", "fighter_b"):
+            raw = _bfo_name_for_api_match(f.get(k) or "")
+            for t in _fighter_name_tokens(raw):
+                if len(t) >= 3:
+                    tokens.add(t.lower())
+    if not tokens:
+        return 0
+    n = 0
+    for e in feed:
+        if not isinstance(e, dict):
+            continue
+        blob = _odds_norm_name(
+            (e.get("home_team") or "") + " " + (e.get("away_team") or "")
+        )
+        if any(tok in blob for tok in tokens):
+            n += 1
+    return n
 
 
 def _append_events_matching_bfo_snapshot(
@@ -1161,8 +1224,8 @@ def _append_events_matching_bfo_snapshot(
         for f in fights:
             if not isinstance(f, dict):
                 continue
-            fa = f.get("fighter_a") or ""
-            fb = f.get("fighter_b") or ""
+            fa = _bfo_name_for_api_match(f.get("fighter_a") or "")
+            fb = _bfo_name_for_api_match(f.get("fighter_b") or "")
             if not fa or not fb:
                 continue
             if _event_matches_bfo_fight_pair(e, fa, fb):
@@ -1288,6 +1351,7 @@ def fetch_rizin_odds_events(
         out.append(_filter_event_bookmakers_to_allowed(e, allowed))
 
     data2: list | None = None
+    data_broad: list = []
     extra_ids = (os.getenv("ODDS_EXTRA_EVENT_IDS") or "").strip()
     if extra_ids:
         p2 = dict(params)
@@ -1349,9 +1413,8 @@ def fetch_rizin_odds_events(
 
     if diagnostics is not None:
         diagnostics["result_count"] = len(out)
-        diagnostics["bfo_fights_for_match"] = len(
-            (bfo_snapshot or {}).get("fights") or []
-        )
+        fights_d = (bfo_snapshot or {}).get("fights") or []
+        diagnostics["bfo_fights_for_match"] = len(fights_d)
         if (
             fetch_mode == "regions"
             and diagnostics.get("mma_regions_feed_count") is None
@@ -1359,6 +1422,17 @@ def fetch_rizin_odds_events(
             diagnostics["mma_regions_feed_count"] = diagnostics.get(
                 "mma_first_fetch_count"
             )
+        if not out and fights_d:
+            feeds: list[list] = [[e for e in data if isinstance(e, dict)]]
+            if isinstance(data2, list):
+                feeds.append([e for e in data2 if isinstance(e, dict)])
+            if data_broad:
+                feeds.append(data_broad)
+            ov_max = 0
+            for fd in feeds:
+                ov_max = max(ov_max, _diag_count_events_with_bfo_token_overlap(fd, fights_d))
+            diagnostics["bfo_token_overlap_event_count"] = ov_max
+            diagnostics["bfo_fuzzy_ratio_applied"] = _bfo_fuzzy_ratio_min()
     return out
 
 
@@ -1549,7 +1623,7 @@ def _odds_api_empty_embed_description(bl: str, diag: dict | None) -> str:
         "**よくある原因**",
         "・**ODDS_BOOKMAKER_KEYS** で指定したブックの行が無い試合は、初回の `bookmakers` 取得の**一覧に含まれない**ことがあります（続けて regions の広い一覧から突合しています）。",
         "・API 側の MMA に **そのカード自体が未掲載**（地域・ブック・時期による）。",
-        "・BFO と API で **選手名の表記**が大きく違い、突合できない。",
+        "・BFO と API で **選手名の表記**が大きく違い、突合できない（**ODDS_BFO_NAME_FUZZY_RATIO** で緩和可）。",
         "",
     ]
     if diag:
@@ -1569,10 +1643,28 @@ def _odds_api_empty_embed_description(bl: str, diag: dict | None) -> str:
             lines.append(f"**診断:** regions 追取得エラー `{err}`")
         if bfo_n is not None:
             lines.append(f"**診断:** BFO からの対戦行 **{bfo_n}** 件を突合に使用")
+        overlap = diag.get("bfo_token_overlap_event_count")
+        if overlap is not None:
+            lines.append(
+                f"**診断:** BFO 選手名トークン（3文字以上）が API 一覧の**どこかの対戦名に現れる**イベント **{overlap}** 件"
+            )
+            if overlap == 0:
+                lines.append(
+                    "→ **解釈:** この一覧に RIZIN 側の選手が**ほぼ載っていない**可能性が高いです（The Odds API の MMA にそのカードが無い／表記が完全に別系）。"
+                )
+            else:
+                lines.append(
+                    "→ **解釈:** 名前の断片はありますが **対戦ペア**として一致しませんでした。しきい値を下げる: **ODDS_BFO_NAME_FUZZY_RATIO=0.74** など。"
+                )
+        fr = diag.get("bfo_fuzzy_ratio_applied")
+        if fr is not None and fr < 1.0:
+            lines.append(
+                f"**診断:** ファジー突合しきい値 **{fr:.2f}**（無効化: **ODDS_BFO_NAME_FUZZY_RATIO=0**）"
+            )
         lines.append("")
     lines.extend(
         [
-            "**試すこと:** **ODDS_EXTRA_EVENT_IDS**（The Odds API の event id） / **ODDS_MATCH_KEYWORDS** に選手名 / **ODDS_FETCH_MODE=regions** 固定。",
+            "**試すこと:** **ODDS_EXTRA_EVENT_IDS** / **ODDS_MATCH_KEYWORDS** に選手名 / **ODDS_FETCH_MODE=regions** / **ODDS_BFO_NAME_FUZZY_RATIO** の調整。",
         ]
     )
     return "\n".join(lines)[:4096]
