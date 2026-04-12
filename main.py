@@ -1615,8 +1615,33 @@ def display_rizin_odds_preview(events: list[dict]) -> None:
     print()
 
 
+def _odds_api_empty_embed_title(diag: dict | None) -> str:
+    """0 件 embed のタイトル。トークン重なり 0 なら結論がはっきりしているので短くする。"""
+    if diag is not None and diag.get("bfo_token_overlap_event_count") == 0:
+        return "📊 The Odds API — 該当なし（一覧に選手名が出ない）"
+    return "📊 RIZIN オッズ（The Odds API）"
+
+
 def _odds_api_empty_embed_description(bl: str, diag: dict | None) -> str:
     """The Odds API が 0 件のときの説明文（キーワードだけに依存しない）。"""
+    if diag is not None and diag.get("bfo_token_overlap_event_count") == 0:
+        n = diag.get("mma_first_fetch_count")
+        bfo_n = diag.get("bfo_fights_for_match")
+        head = []
+        if n is not None:
+            head.append(f"MMA 一覧 **{n}** 件を取得し、")
+        if bfo_n is not None:
+            head.append(f"BFO **{bfo_n}** 対戦と突合しましたが、")
+        head_s = "".join(head) if head else ""
+        return (
+            f"{head_s}"
+            "**BFO の選手名（3文字以上の断片）が、The Odds API のどの対戦名にも含まれませんでした。**\n\n"
+            "**結論:** この API の MMA データには **その RIZIN カードがおそらく載っていません**（掲載地域・ブック・プロモの都合）。"
+            " キーワードやファジー比較だけでは直りません。\n\n"
+            "**次の一手:** the-odds-api で **event id** が取れるなら **ODDS_EXTRA_EVENT_IDS**。"
+            " 無理なら **オッズは [1/2] Best Fight Odds のみ**で十分です。"
+        )[:4096]
+
     lines = [
         "**状況:** The Odds API から、キーワード（**ODDS_MATCH_KEYWORDS**）と **BFO 対戦名の突合**のあとも、該当する試合がありませんでした。",
         "",
@@ -1693,7 +1718,7 @@ def send_rizin_odds_to_discord(
             print("RIZIN オッズ: The Odds API 該当なし（通知スキップ）")
             return
         embed = {
-            "title": "📊 RIZIN オッズ（The Odds API）",
+            "title": _odds_api_empty_embed_title(odds_empty_diagnostics),
             "description": _odds_api_empty_embed_description(bl, odds_empty_diagnostics),
             "color": 0x95A5A6,
             "footer": {"text": f"The Odds API · {bl}"},
