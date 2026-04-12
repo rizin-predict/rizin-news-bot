@@ -1119,7 +1119,16 @@ def _fighter_loose_match(side: str, card_name: str) -> bool:
         return True
     st = _fighter_name_tokens(side)
     ct = _fighter_name_tokens(card_name)
-    return bool(st & ct)
+    if st & ct:
+        return True
+    # BFO と API で表記がずれるとき（長いトークンが片方にのみ含まれる）
+    for tok in ct:
+        if len(tok) >= 4 and tok in s:
+            return True
+    for tok in st:
+        if len(tok) >= 4 and tok in c:
+            return True
+    return False
 
 
 def _event_matches_bfo_fight_pair(event: dict, fa: str, fb: str) -> bool:
@@ -1138,7 +1147,10 @@ def _append_events_matching_bfo_snapshot(
     seen_ids: set[str],
     out: list[dict],
 ) -> None:
-    """キーワードで拾えなかったとき、BFO の対戦名と API の home/away を照合して追補。"""
+    """キーワードで拾えなかったとき、BFO の対戦名と API の home/away を照合して追補。
+
+    優先ブックに行が無い場合は他ブックの h2h を表示する（`_discord_any_book_h2h`）。
+    """
     for e in feed:
         if not isinstance(e, dict):
             continue
@@ -1160,7 +1172,26 @@ def _append_events_matching_bfo_snapshot(
             continue
         if eid:
             seen_ids.add(eid)
-        out.append(_filter_event_bookmakers_to_allowed(e, allowed))
+        fe = _filter_event_bookmakers_to_allowed(e, allowed)
+        if not fe.get("bookmakers"):
+            fe = dict(e)
+            fe["_discord_any_book_h2h"] = True
+        out.append(fe)
+
+
+def _fetch_mma_odds_regions_feed(api_key: str) -> list[dict]:
+    """bookmakers 無し・regions のみで MMA オッズ一覧（掲載試合が広い）。API クォータに注意。"""
+    regions = (os.getenv("ODDS_REGIONS") or "").strip() or ODDS_REGIONS_DEFAULT
+    params = {
+        "apiKey": api_key,
+        "markets": ODDS_MARKETS,
+        "oddsFormat": ODDS_FORMAT,
+        "regions": regions,
+    }
+    resp = requests.get(ODDS_API_BASE, params=params, timeout=25)
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, list) else []
 
 
 def _filter_event_bookmakers_to_allowed(event: dict, allowed: frozenset[str]) -> dict:
@@ -1190,6 +1221,7 @@ def fetch_rizin_odds_events(
     *,
     bookmakers: str = ODDS_BOOKMAKER_KEYS,
     bfo_snapshot: dict | None = None,
+    diagnostics: dict | None = None,
 ) -> list[dict]:
     """The Odds API から MMA オッズを取得し、キーワードに合致する試合のみ返す（単体呼び出し可）。
 
@@ -1199,8 +1231,11 @@ def fetch_rizin_odds_events(
     `bfo_snapshot`（Best Fight Odds の対戦表）があれば、選手名の突き合わせで追補する
     （`ODDS_BFO_NAME_MATCH=0` で無効化）。
 
+    **bookmakers 指定の1回目取得では、対象ブックが付いていない試合が一覧に載らない**ことがある。
+    その場合は **regions のみの追加取得**（`ODDS_BFO_BROAD_REGIONS_FALLBACK` 既定1）で広い一覧から BFO 名突合する。
+
     キーワードでも拾えない場合は `ODDS_EXTRA_EVENT_IDS`（The Odds API の event id カンマ区切り）で追補可能。
-    その後 `bookmakers` 引数で許可したブック以外は落として返す。
+    その後 `bookmakers` 引数で許可したブック以外は落として返す（突合後は他ブック表示可）。
     """
     key = (api_key or "").strip()
     if not key:
@@ -1226,8 +1261,17 @@ def fetch_rizin_odds_events(
     resp = requests.get(ODDS_API_BASE, params=params, timeout=20)
     resp.raise_for_status()
     data = resp.json()
+    if diagnostics is not None:
+        diagnostics["primary_fetch_mode"] = "regions" if fetch_mode == "regions" else "bookmakers"
+        diagnostics["primary_fetch_param"] = regions if fetch_mode == "regions" else bm_arg
+
     if not isinstance(data, list):
+        if diagnostics is not None:
+            diagnostics["mma_first_fetch_count"] = 0
         return []
+
+    if diagnostics is not None:
+        diagnostics["mma_first_fetch_count"] = sum(1 for x in data if isinstance(x, dict))
 
     allowed = frozenset(k.strip().lower() for k in bm_arg.split(",") if k.strip())
 
@@ -1274,6 +1318,47 @@ def fetch_rizin_odds_events(
             _append_events_matching_bfo_snapshot(data, fights, allowed, seen_ids, out)
             if isinstance(data2, list):
                 _append_events_matching_bfo_snapshot(data2, fights, allowed, seen_ids, out)
+
+    broad_ok = (os.getenv("ODDS_BFO_BROAD_REGIONS_FALLBACK") or "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    # bookmakers 指定のときは一覧が狭いので、regions の広い一覧でもう一度 BFO 名突合する
+    if (
+        not out
+        and broad_ok
+        and bfo_match
+        and bfo_snapshot
+        and fetch_mode != "regions"
+    ):
+        fights = bfo_snapshot.get("fights") or []
+        if fights:
+            try:
+                data_broad = _fetch_mma_odds_regions_feed(key)
+            except Exception as exc:
+                if diagnostics is not None:
+                    diagnostics["regions_fallback_error"] = str(exc)
+                data_broad = []
+            if diagnostics is not None:
+                diagnostics["mma_regions_feed_count"] = len(data_broad)
+            _append_events_matching_bfo_snapshot(
+                data_broad, fights, allowed, seen_ids, out
+            )
+
+    if diagnostics is not None:
+        diagnostics["result_count"] = len(out)
+        diagnostics["bfo_fights_for_match"] = len(
+            (bfo_snapshot or {}).get("fights") or []
+        )
+        if (
+            fetch_mode == "regions"
+            and diagnostics.get("mma_regions_feed_count") is None
+        ):
+            diagnostics["mma_regions_feed_count"] = diagnostics.get(
+                "mma_first_fetch_count"
+            )
     return out
 
 
@@ -1391,12 +1476,13 @@ def _build_single_match_embed(event: dict) -> dict:
     commence = _fmt_commence_jp((event.get("commence_time") or "").strip())
 
     allowed = _odds_allowed_bookmaker_key_set()
+    any_book = bool(event.get("_discord_any_book_h2h"))
     fields: list[dict] = []
     for bm in event.get("bookmakers") or []:
         if not isinstance(bm, dict):
             continue
         bk = (bm.get("key") or "").strip().lower()
-        if bk and bk not in allowed:
+        if not any_book and bk and bk not in allowed:
             continue
         btitle = (bm.get("title") or bm.get("key") or "book").strip()
         btitle = btitle.replace("**", "＊＊")
@@ -1426,9 +1512,12 @@ def _build_single_match_embed(event: dict) -> dict:
     }
     if desc_parts:
         embed["description"] = "\n".join(desc_parts)[:4096]
-    embed["footer"] = {
-        "text": f"The Odds API · {_odds_primary_book_label()} · 〇=本命（低オッズ）△=対戦相手（高オッズ）",
-    }
+    foot = (
+        "The Odds API · 優先ブック外のオッズを表示 · 〇=本命 △=対戦相手"
+        if any_book
+        else f"The Odds API · {_odds_primary_book_label()} · 〇=本命（低オッズ）△=対戦相手（高オッズ）"
+    )
+    embed["footer"] = {"text": foot}
     return embed
 
 
@@ -1452,11 +1541,49 @@ def display_rizin_odds_preview(events: list[dict]) -> None:
     print()
 
 
+def _odds_api_empty_embed_description(bl: str, diag: dict | None) -> str:
+    """The Odds API が 0 件のときの説明文（キーワードだけに依存しない）。"""
+    lines = [
+        "**状況:** The Odds API から、キーワード（**ODDS_MATCH_KEYWORDS**）と **BFO 対戦名の突合**のあとも、該当する試合がありませんでした。",
+        "",
+        "**よくある原因**",
+        "・**ODDS_BOOKMAKER_KEYS** で指定したブックの行が無い試合は、初回の `bookmakers` 取得の**一覧に含まれない**ことがあります（続けて regions の広い一覧から突合しています）。",
+        "・API 側の MMA に **そのカード自体が未掲載**（地域・ブック・時期による）。",
+        "・BFO と API で **選手名の表記**が大きく違い、突合できない。",
+        "",
+    ]
+    if diag:
+        pmode = diag.get("primary_fetch_mode") or "?"
+        pparam = diag.get("primary_fetch_param") or ""
+        n0 = diag.get("mma_first_fetch_count")
+        n1 = diag.get("mma_regions_feed_count")
+        bfo_n = diag.get("bfo_fights_for_match")
+        if n0 is not None:
+            lines.append(
+                f"**診断:** 初回取得 MMA 件数 **{n0}**（モード: `{pmode}` / `{pparam}`）"
+            )
+        if n1 is not None:
+            lines.append(f"**診断:** regions 追取得の件数 **{n1}**")
+        if diag.get("regions_fallback_error"):
+            err = str(diag["regions_fallback_error"])[:180]
+            lines.append(f"**診断:** regions 追取得エラー `{err}`")
+        if bfo_n is not None:
+            lines.append(f"**診断:** BFO からの対戦行 **{bfo_n}** 件を突合に使用")
+        lines.append("")
+    lines.extend(
+        [
+            "**試すこと:** **ODDS_EXTRA_EVENT_IDS**（The Odds API の event id） / **ODDS_MATCH_KEYWORDS** に選手名 / **ODDS_FETCH_MODE=regions** 固定。",
+        ]
+    )
+    return "\n".join(lines)[:4096]
+
+
 def send_rizin_odds_to_discord(
     events: list[dict],
     *,
     message_intro: str | None = None,
     skip_empty_notification: bool = False,
+    odds_empty_diagnostics: dict | None = None,
 ) -> None:
     """RIZIN オッズを Discord Embed で送信する。"""
     import time
@@ -1474,15 +1601,8 @@ def send_rizin_odds_to_discord(
             print("RIZIN オッズ: The Odds API 該当なし（通知スキップ）")
             return
         embed = {
-            "title": "📊 RIZIN オッズ（MMA）",
-            "description": (
-                "The Odds API の応答に、**ODDS_MATCH_KEYWORDS**（既定: RIZIN / Landmark 系）に合う試合がありませんでした。\n"
-                "・API は多くの場合「選手名のみ」で、**JSON 内に RIZIN という文字列が無い**ことがあります（サイトの表記とは別）\n"
-                "・**auto かつ [1/2] と併用時**は BFO の対戦名で突き合わせる **ODDS_BFO_NAME_MATCH**（既定1）も試しています\n"
-                "・**ODDS_MATCH_KEYWORDS** にカード固有の文字列や選手名の一部を追加して試してください\n"
-                "・The Odds API の **event id** が分かる場合は **ODDS_EXTRA_EVENT_IDS** で追補できます\n"
-                "・**ODDS_FETCH_MODE=regions** にすると regions ベース取得に戻します（**ODDS_REGIONS**）"
-            )[:4096],
+            "title": "📊 RIZIN オッズ（The Odds API）",
+            "description": _odds_api_empty_embed_description(bl, odds_empty_diagnostics),
             "color": 0x95A5A6,
             "footer": {"text": f"The Odds API · {bl}"},
         }
@@ -1615,12 +1735,16 @@ def fetch_and_send_rizin_odds() -> dict:
             f"（the-odds-api.com · {bl} · 〇.〇〇倍表記）"
         )
         try:
-            events = fetch_rizin_odds_events(key, bfo_snapshot=snap)
+            api_diag: dict = {}
+            events = fetch_rizin_odds_events(
+                key, bfo_snapshot=snap, diagnostics=api_diag
+            )
             api_n = len(events)
             send_rizin_odds_to_discord(
                 events,
                 message_intro=api_intro,
                 skip_empty_notification=False,
+                odds_empty_diagnostics=api_diag if not events else None,
             )
         except requests.HTTPError as e:
             print(
@@ -2046,11 +2170,16 @@ def main():
         key = (os.getenv("ODDS_API_KEY") or "").strip()
         if key:
             try:
-                events = fetch_rizin_odds_events(key, bfo_snapshot=snap)
+                _diag: dict = {}
+                events = fetch_rizin_odds_events(
+                    key, bfo_snapshot=snap, diagnostics=_diag
+                )
                 print(
                     f"【2】The Odds API · {len(events)} 試合（{_odds_primary_book_label()}）"
-                    " · キーワード0件時は BFO の対戦名で突合"
+                    " · BFO 名突合 + regions フォールバック"
                 )
+                if not events:
+                    print(f"  （診断） {_diag}")
                 display_rizin_odds_preview(events)
             except Exception as exc:
                 print(f"The Odds API 取得エラー: {exc}")
