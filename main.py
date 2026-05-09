@@ -17,6 +17,7 @@ import re
 import sys
 import unicodedata
 from datetime import datetime
+from urllib.parse import urlparse
 
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -817,6 +818,51 @@ def _bfo_header_labels(ot) -> list[str]:
     return [th.get_text(" ", strip=True) for th in rows[-1].select("th")]
 
 
+def _bfo_env_override_event_path() -> str | None:
+    """一覧が取れない・パスが変わったとき用。`/events/...` またはイベント URL 全体。"""
+    raw = (os.getenv("BFO_RIZIN_EVENT_PATH") or os.getenv("BFO_RIZIN_EVENT_URL") or "").strip()
+    if not raw:
+        return None
+    if re.match(r"^https?://", raw, re.I):
+        path = (urlparse(raw).path or "").strip()
+        return path if path.startswith("/events/") else None
+    if raw.startswith("/events/"):
+        return raw
+    if raw.startswith("events/"):
+        return "/" + raw
+    return None
+
+
+def _bfo_listing_find_rizin_event_path(html: str) -> str | None:
+    """MMA 一覧 HTML から RIZIN カードの相対パスを1つ返す（見つからなければ None）。"""
+    if not html:
+        return None
+    # 引用符どちらでも（BFO の HTML 変更に追従）
+    m = re.search(r'href=(["\'])(/events/rizin[^"\']*)\1', html, re.IGNORECASE)
+    if m:
+        return m.group(2)
+    m2 = re.search(r'href="(/events/rizin[^"]*)"', html, re.IGNORECASE)
+    if m2:
+        return m2.group(1)
+    # 見出しは「Rizin」、slug に rizin が無いケースは稀だが、一覧 DOM を走査
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return None
+    for div in soup.select("div.table-div"):
+        a = div.select_one(".table-header a")
+        if not a:
+            continue
+        href = (a.get("href") or "").strip()
+        if not href.startswith("/events/"):
+            continue
+        h1 = a.select_one("h1")
+        title = h1.get_text(strip=True) if h1 else ""
+        if "rizin" in href.lower() or "rizin" in title.lower():
+            return href
+    return None
+
+
 def _bfo_pick_book_column(heads: list[str], tr_a, tr_b, priority: list[str]) -> tuple[int, str]:
     def pair_at(idx: int) -> tuple[str, str]:
         return _bfo_td_moneyline(tr_a, idx), _bfo_td_moneyline(tr_b, idx)
@@ -842,17 +888,20 @@ def _bfo_pick_book_column(heads: list[str], tr_a, tr_b, priority: list[str]) -> 
 
 def fetch_bfo_rizin_snapshot() -> dict | None:
     """Best Fight Odds の MMA 一覧から RIZIN イベントを1つ選び、勝敗オッズを読む。"""
-    r = requests.get(
-        BFO_LISTING_URL,
-        headers={"User-Agent": _UA},
-        timeout=25,
-    )
-    r.raise_for_status()
-    m = re.search(r'href="(/events/rizin[^"]*)"', r.text, re.IGNORECASE)
-    if not m:
+    load_dotenv(dotenv_path=pathlib.Path(__file__).resolve().parent / ".env")
+    rel = _bfo_env_override_event_path()
+    if not rel:
+        r = requests.get(
+            BFO_LISTING_URL,
+            headers={"User-Agent": _UA},
+            timeout=25,
+        )
+        r.raise_for_status()
+        rel = _bfo_listing_find_rizin_event_path(r.text)
+    if not rel:
         return None
 
-    page_url = f"{BFO_SITE_URL}{m.group(1)}"
+    page_url = f"{BFO_SITE_URL}{rel}" if rel.startswith("/") else rel
     r2 = requests.get(page_url, headers={"User-Agent": _UA}, timeout=25)
     r2.raise_for_status()
     soup = BeautifulSoup(r2.text, "html.parser")
@@ -986,7 +1035,8 @@ def send_bfo_rizin_to_discord(snapshot: dict | None, *, message_intro: str | Non
             "title": "📊 RIZIN オッズ",
             "description": (
                 f"**データ元:** [{BFO_SITE_NAME}]({BFO_SITE_URL})\n"
-                "MMA 一覧に **RIZIN** のイベントリンク（`/events/rizin…`）が見つかりませんでした。"
+                "MMA 一覧から **RIZIN** イベント（`/events/…` の **rizin** スラッグ／見出し）を特定できませんでした。\n"
+                "一覧がボット対策で欠ける環境では **`BFO_RIZIN_EVENT_PATH=/events/rizin-…`**（または **`BFO_RIZIN_EVENT_URL`**）の指定を試してください。"
             )[:4096],
             "color": 0x95A5A6,
             "footer": {"text": f"{BFO_SITE_NAME}（bestfightodds.com）"},
